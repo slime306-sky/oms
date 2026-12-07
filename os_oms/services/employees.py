@@ -1,0 +1,165 @@
+from uuid import UUID
+
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
+
+from os_acm.core.database import SessionFactory as ACMSessionFactory
+from os_acm.services.roles import assign_role
+from os_auth.core.database import SessionLocal as AuthSessionLocal
+from os_auth.services.auth_services import AuthError, AuthService, Identity
+from os_auth.services.otp_services import EmailDeliveryError, issue_email_otp
+from os_oms.model.department import Department
+from os_oms.model.employee import Employee
+from os_oms.model.family_member import FamilyMember
+from os_oms.schema.employees import EmployeeCreateRequest, EmployeeCreateResponse
+
+
+def _register_auth_user(
+    email: str,
+    username: str,
+    password: str,
+    *,
+    send_verification_otp: bool = False,
+) -> Identity:
+    service = AuthService()
+    with AuthSessionLocal() as auth_db:
+        identity = service.register_user(auth_db, email, username, password)
+        if send_verification_otp:
+            issue_email_otp(auth_db, identity.user_id)
+        return identity
+
+
+def _delete_auth_user(user_id: UUID) -> None:
+    service = AuthService()
+    with AuthSessionLocal() as auth_db:
+        service.delete_user(auth_db, user_id)
+
+
+async def create_employee_with_auth(
+    db: AsyncSession,
+    payload: EmployeeCreateRequest,
+) -> EmployeeCreateResponse:
+    """Create an Auth identity, an OMS Employee record, and optionally an ACM role assignment."""
+    username = payload.username or f"{payload.first_name} {payload.last_name}".strip()
+
+    departments: list[Department] = []
+    if payload.department_ids:
+        result = await db.execute(
+            select(Department).where(Department.id.in_(payload.department_ids))
+        )
+        departments = list(result.scalars().all())
+        found_ids = {dept.id for dept in departments}
+        missing_ids = [dept_id for dept_id in payload.department_ids if dept_id not in found_ids]
+        if missing_ids:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Departments not found: {missing_ids}",
+            )
+
+    try:
+        identity = await run_in_threadpool(
+            _register_auth_user,
+            str(payload.email),
+            username,
+            payload.password,
+            send_verification_otp=payload.send_verification_otp,
+        )
+    except AuthError as error:
+        raise HTTPException(status_code=error.status_code, detail=error.message) from error
+    except EmailDeliveryError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Verification email could not be delivered.",
+        ) from error
+
+    employee = Employee(
+        user_id=identity.user_id,
+        employee_id=payload.employee_id,
+        interview_date=payload.interview_date,
+        first_name=payload.first_name,
+        middle_name=payload.middle_name,
+        last_name=payload.last_name,
+        gender=payload.gender,
+        contact_no=payload.contact_no,
+        alt_contact_no=payload.alt_contact_no,
+        date_of_birth=payload.date_of_birth,
+        pan=payload.pan,
+        aadhar=payload.aadhar,
+        current_address=payload.current_address,
+        permanent_address=payload.permanent_address,
+        bank_name=payload.bank_name,
+        bank_account_no=payload.bank_account_no,
+        bank_ifsc=payload.bank_ifsc,
+        qualifications=payload.qualifications,
+        passout_year=payload.passout_year,
+        experience_years=payload.experience_years,
+        last_salary=payload.last_salary,
+        skills=payload.skills,
+        designation=payload.designation,
+        location=payload.location,
+        date_of_joining=payload.date_of_joining,
+        date_of_leaving=payload.date_of_leaving,
+        is_active=payload.is_active,
+        is_tms_user=payload.is_tms_user,
+        departments=departments,
+        family_members=[
+            FamilyMember(
+                member_name=member.member_name,
+                relation=member.relation,
+                date_of_birth=member.date_of_birth,
+                age=member.age,
+                occupation=member.occupation,
+            )
+            for member in payload.family_members
+        ],
+    )
+
+    try:
+        db.add(employee)
+        await db.commit()
+    except IntegrityError as error:
+        await db.rollback()
+        await run_in_threadpool(_delete_auth_user, identity.user_id)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Employee with this identifier already exists.",
+        ) from error
+    except Exception:
+        await db.rollback()
+        await run_in_threadpool(_delete_auth_user, identity.user_id)
+        raise
+
+    if payload.role_id is not None:
+        async with ACMSessionFactory() as acm_db:
+            try:
+                await assign_role(acm_db, identity.user_id, payload.role_id)
+                await acm_db.commit()
+            except Exception as error:
+                await acm_db.rollback()
+                await db.delete(employee)
+                await db.commit()
+                await run_in_threadpool(_delete_auth_user, identity.user_id)
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Failed to assign ACM role to employee.",
+                ) from error
+
+    return EmployeeCreateResponse(
+        user_id=identity.user_id,
+        email=identity.email,
+        username=identity.username,
+        employee_id=employee.employee_id,
+        first_name=employee.first_name,
+        middle_name=employee.middle_name,
+        last_name=employee.last_name,
+        gender=employee.gender,
+        designation=employee.designation,
+        location=employee.location,
+        is_active=employee.is_active,
+        is_tms_user=employee.is_tms_user,
+        role_id=payload.role_id,
+        department_ids=[dept.id for dept in departments],
+    )

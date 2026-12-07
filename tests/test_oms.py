@@ -1,0 +1,406 @@
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from os_acm.core.database import get_db as get_acm_db
+from os_acm.integration import permissions
+from os_acm.model import Base as ACMBase
+from os_acm.model import Permission, Role, RolePermission, Service, UserRole
+from os_acm.services.access import get_current_user
+from os_auth.core.database import Base as AuthBase
+from os_oms.core.database import get_db as get_oms_db
+from os_oms.main import app
+from os_oms.model import Base, Category, Department, Employee, FamilyMember, Gender
+import os_oms.services.employees as employee_service_module
+
+
+def test_oms_health() -> None:
+    client = TestClient(app)
+    response = client.get("/oms/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "module": "oms"}
+
+
+def test_oms_protected_routes_require_auth() -> None:
+    client = TestClient(app)
+    for path in ("/oms/employees", "/oms/employees/me", "/oms/departments"):
+        response = client.get(path)
+        assert response.status_code in {401, 403}
+
+
+def test_oms_permissions_declared() -> None:
+    permissions._declared_permissions.clear()
+    import importlib
+    import os_oms.integration.acm_permissions as oms_perms
+
+    importlib.reload(oms_perms)
+    names = [name for name, _ in permissions._declared_permissions]
+    assert not any(name.startswith("oms.order.") for name in names)
+    for expected in (
+        "oms.employee.create",
+        "oms.employee.list",
+        "oms.department.create",
+        "oms.department.list",
+        "oms.department.list.all",
+        "oms.category.create",
+        "oms.category.list",
+        "oms.category.list.all",
+        "oms.family_member.create",
+        "oms.family_member.list",
+    ):
+        assert expected in names
+
+
+async def test_employee_department_family_models_and_encryption() -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    auth_user_id = uuid4()
+
+    async with session_factory() as session:
+        dept = Department(name="Engineering")
+        emp = Employee(
+            user_id=auth_user_id,
+            employee_id="EMP-001",
+            first_name="Ada",
+            last_name="Lovelace",
+            gender=Gender.FEMALE,
+            pan="ABCDE1234F",
+            qualifications=["B.Tech"],
+            skills=["Python", "FastAPI"],
+            departments=[dept],
+            family_members=[
+                FamilyMember(member_name="Byron", relation="Father"),
+            ],
+        )
+        session.add(emp)
+        await session.commit()
+
+    async with session_factory() as session:
+        loaded = await session.get(Employee, auth_user_id)
+        assert loaded is not None
+        assert loaded.user_id == auth_user_id
+        assert loaded.pan == "ABCDE1234F"
+        assert loaded.qualifications == ["B.Tech"]
+        assert loaded.skills == ["Python", "FastAPI"]
+
+    await engine.dispose()
+
+
+async def test_create_employee_with_auth_and_acm(monkeypatch) -> None:
+    # Isolated in-memory Auth DB (sync)
+    auth_engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    AuthBase.metadata.create_all(auth_engine)
+    auth_session_factory = sessionmaker(bind=auth_engine, autoflush=False, autocommit=False)
+    monkeypatch.setattr(employee_service_module, "AuthSessionLocal", auth_session_factory)
+
+    # Isolated in-memory OMS DB (async)
+    oms_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with oms_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    oms_session_factory = async_sessionmaker(oms_engine, expire_on_commit=False)
+
+    # Isolated in-memory ACM DB (async)
+    acm_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with acm_engine.begin() as conn:
+        await conn.run_sync(ACMBase.metadata.create_all)
+    acm_session_factory = async_sessionmaker(acm_engine, expire_on_commit=False)
+    monkeypatch.setattr(employee_service_module, "ACMSessionFactory", acm_session_factory)
+
+    # Seed ACM service, permission, role, and caller user_role
+    caller_user_id = uuid4()
+    async with acm_session_factory() as acm_db:
+        svc = Service(identifier="oms", name="OMS", permission_config_path="acm_permissions.py")
+        acm_db.add(svc)
+        await acm_db.flush()
+
+        perm = Permission(service_id=svc.id, name="oms.employee.create", description="Create")
+        role = Role(name="OMS Admin", description="Admin")
+        employee_role = Role(name="OMS Employee", description="Employee")
+        acm_db.add_all([perm, role, employee_role])
+        await acm_db.flush()
+
+        acm_db.add(RolePermission(role_id=role.id, permission_id=perm.id))
+        acm_db.add(UserRole(user_id=caller_user_id, role_id=role.id))
+        await acm_db.commit()
+        target_role_id = employee_role.id
+
+    async with oms_session_factory() as oms_db:
+        dept = Department(name="Operations")
+        oms_db.add(dept)
+        await oms_db.commit()
+        dept_id = dept.id
+
+    class _FakeUser:
+        def __init__(self, user_id):
+            self.id = user_id
+            self.user_id = user_id
+
+    async def override_oms_db():
+        async with oms_session_factory() as session:
+            yield session
+
+    async def override_acm_db():
+        async with acm_session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_oms_db] = override_oms_db
+    app.dependency_overrides[get_acm_db] = override_acm_db
+    app.dependency_overrides[get_current_user] = lambda: _FakeUser(caller_user_id)
+
+    try:
+        client = TestClient(app)
+        response = client.post(
+            "/oms/employees",
+            json={
+                "email": "ada@example.com",
+                "password": "strong-password-123",
+                "role_id": str(target_role_id),
+                "employee_id": "EMP-100",
+                "first_name": "Ada",
+                "last_name": "Lovelace",
+                "gender": "female",
+                "department_ids": [dept_id],
+                "family_members": [
+                    {"member_name": "Byron", "relation": "Father"},
+                ],
+            },
+        )
+        assert response.status_code == 201, response.text
+        data = response.json()
+        assert data["email"] == "ada@example.com"
+        assert data["username"] == "Ada Lovelace"
+        assert data["employee_id"] == "EMP-100"
+        assert data["role_id"] == str(target_role_id)
+        assert data["department_ids"] == [dept_id]
+    finally:
+        app.dependency_overrides.clear()
+        await oms_engine.dispose()
+        await acm_engine.dispose()
+        auth_engine.dispose()
+
+
+async def test_department_multiple_categories() -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with session_factory() as session:
+        dept = Department(
+            name="IT",
+            categories=[
+                Category(name="Hardware", description="Laptops and peripherals"),
+                Category(name="Software", description="Licenses and tools"),
+            ],
+        )
+        session.add(dept)
+        await session.commit()
+        dept_id = dept.id
+
+    async with session_factory() as session:
+        from sqlalchemy import select
+        from sqlalchemy.orm import selectinload
+
+        result = await session.execute(
+            select(Department)
+            .options(selectinload(Department.categories))
+            .where(Department.id == dept_id)
+        )
+        loaded = result.scalar_one()
+        assert {c.name for c in loaded.categories} == {"Hardware", "Software"}
+
+    await engine.dispose()
+
+
+async def test_list_departments_permission_scoping() -> None:
+    oms_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with oms_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    oms_session_factory = async_sessionmaker(oms_engine, expire_on_commit=False)
+
+    acm_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with acm_engine.begin() as conn:
+        await conn.run_sync(ACMBase.metadata.create_all)
+    acm_session_factory = async_sessionmaker(acm_engine, expire_on_commit=False)
+
+    regular_user_id = uuid4()
+    admin_user_id = uuid4()
+    no_perm_user_id = uuid4()
+
+    async with oms_session_factory() as oms_db:
+        dept_eng = Department(name="Engineering")
+        dept_hr = Department(name="HR")
+        emp = Employee(
+            user_id=regular_user_id,
+            first_name="Regular",
+            last_name="User",
+            departments=[dept_eng],
+        )
+        oms_db.add_all([dept_eng, dept_hr, emp])
+        await oms_db.commit()
+
+    async with acm_session_factory() as acm_db:
+        svc = Service(identifier="oms", name="OMS", permission_config_path="acm_permissions.py")
+        acm_db.add(svc)
+        await acm_db.flush()
+
+        perm_list = Permission(service_id=svc.id, name="oms.department.list", description="Own")
+        perm_list_all = Permission(
+            service_id=svc.id, name="oms.department.list.all", description="All"
+        )
+        role_user = Role(name="Employee", description="Regular user")
+        role_admin = Role(name="Admin", description="Higher authority")
+        acm_db.add_all([perm_list, perm_list_all, role_user, role_admin])
+        await acm_db.flush()
+
+        acm_db.add(RolePermission(role_id=role_user.id, permission_id=perm_list.id))
+        acm_db.add(RolePermission(role_id=role_admin.id, permission_id=perm_list_all.id))
+        acm_db.add(UserRole(user_id=regular_user_id, role_id=role_user.id))
+        acm_db.add(UserRole(user_id=admin_user_id, role_id=role_admin.id))
+        await acm_db.commit()
+
+    class _FakeUser:
+        def __init__(self, user_id):
+            self.id = user_id
+            self.user_id = user_id
+
+    current_uid = {"id": regular_user_id}
+
+    async def override_oms_db():
+        async with oms_session_factory() as session:
+            yield session
+
+    async def override_acm_db():
+        async with acm_session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_oms_db] = override_oms_db
+    app.dependency_overrides[get_acm_db] = override_acm_db
+    app.dependency_overrides[get_current_user] = lambda: _FakeUser(current_uid["id"])
+
+    try:
+        client = TestClient(app)
+
+        # Regular user with oms.department.list sees only Engineering
+        res_user = client.get("/oms/departments")
+        assert res_user.status_code == 200, res_user.text
+        assert [d["name"] for d in res_user.json()["departments"]] == ["Engineering"]
+
+        # Higher authority with oms.department.list.all sees both Engineering and HR
+        current_uid["id"] = admin_user_id
+        res_admin = client.get("/oms/departments")
+        assert res_admin.status_code == 200, res_admin.text
+        assert {d["name"] for d in res_admin.json()["departments"]} == {"Engineering", "HR"}
+
+        # User with neither permission gets 403
+        current_uid["id"] = no_perm_user_id
+        res_none = client.get("/oms/departments")
+        assert res_none.status_code == 403
+    finally:
+        app.dependency_overrides.clear()
+        await oms_engine.dispose()
+        await acm_engine.dispose()
+
+
+async def test_list_employees_and_categories_permission_scoping() -> None:
+    oms_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with oms_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    oms_session_factory = async_sessionmaker(oms_engine, expire_on_commit=False)
+
+    acm_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with acm_engine.begin() as conn:
+        await conn.run_sync(ACMBase.metadata.create_all)
+    acm_session_factory = async_sessionmaker(acm_engine, expire_on_commit=False)
+
+    regular_user_id = uuid4()
+    other_user_id = uuid4()
+    admin_user_id = uuid4()
+
+    async with oms_session_factory() as oms_db:
+        dept_eng = Department(name="Engineering", categories=[Category(name="Backend")])
+        dept_hr = Department(name="HR", categories=[Category(name="Payroll")])
+        emp_regular = Employee(
+            user_id=regular_user_id,
+            first_name="Regular",
+            last_name="User",
+            departments=[dept_eng],
+        )
+        emp_other = Employee(
+            user_id=other_user_id,
+            first_name="Other",
+            last_name="User",
+            departments=[dept_hr],
+        )
+        oms_db.add_all([dept_eng, dept_hr, emp_regular, emp_other])
+        await oms_db.commit()
+        eng_id = dept_eng.id
+        hr_id = dept_hr.id
+
+    async with acm_session_factory() as acm_db:
+        svc = Service(identifier="oms", name="OMS", permission_config_path="acm_permissions.py")
+        acm_db.add(svc)
+        await acm_db.flush()
+
+        p_cat = Permission(service_id=svc.id, name="oms.category.list", description="Own")
+        p_cat_all = Permission(service_id=svc.id, name="oms.category.list.all", description="All")
+        role_user = Role(name="Employee", description="Regular user")
+        role_admin = Role(name="Admin", description="Higher authority")
+        acm_db.add_all([p_cat, p_cat_all, role_user, role_admin])
+        await acm_db.flush()
+
+        acm_db.add_all(
+            [
+                RolePermission(role_id=role_user.id, permission_id=p_cat.id),
+                RolePermission(role_id=role_admin.id, permission_id=p_cat_all.id),
+                UserRole(user_id=regular_user_id, role_id=role_user.id),
+                UserRole(user_id=admin_user_id, role_id=role_admin.id),
+            ]
+        )
+        await acm_db.commit()
+
+    class _FakeUser:
+        def __init__(self, user_id):
+            self.id = user_id
+            self.user_id = user_id
+
+    current_uid = {"id": regular_user_id}
+
+    async def override_oms_db():
+        async with oms_session_factory() as session:
+            yield session
+
+    async def override_acm_db():
+        async with acm_session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_oms_db] = override_oms_db
+    app.dependency_overrides[get_acm_db] = override_acm_db
+    app.dependency_overrides[get_current_user] = lambda: _FakeUser(current_uid["id"])
+
+    try:
+        client = TestClient(app)
+
+        # Regular user sees only own department categories
+        assert client.get(f"/oms/departments/{eng_id}/categories").status_code == 200
+        assert client.get(f"/oms/departments/{hr_id}/categories").status_code == 403
+
+        # Higher authority sees any department's categories
+        current_uid["id"] = admin_user_id
+        assert client.get(f"/oms/departments/{hr_id}/categories").status_code == 200
+    finally:
+        app.dependency_overrides.clear()
+        await oms_engine.dispose()
+        await acm_engine.dispose()
+

@@ -1,0 +1,517 @@
+# OMS API Contract
+
+Order Management System (`os-oms`) HTTP API contract.
+
+## Overview
+
+- **Base URL (local)**: `http://127.0.0.1:8002`
+- **API Prefix**: `/oms`
+- **Authentication**: Bearer JWT issued by `os-auth` (`Authorization: Bearer <access_token>`).
+- **Authorization**: RBAC permissions enforced via `os-acm` (`require_permission`).
+- **Common Error Responses**:
+  - `401 Unauthorized`: Missing, invalid, expired, inactive, or unverified Auth token/identity.
+  - `403 Forbidden`: Authenticated user lacks the required ACM permission (or department membership for scoped `.list` routes).
+  - `404 Not Found`: Target resource (`employee`, `department`, `category`, `family_member`) does not exist.
+  - `409 Conflict`: Unique constraint violation (duplicate `employee_id`, `department.name`, or `(department_id, category.name)`).
+  - `422 Unprocessable Entity`: Request validation error.
+
+---
+
+## Route Summary
+
+| Method | Path | Required Permission | Success Status | Description |
+|---|---|---|---|---|
+| `GET` | `/oms/health` | None | `200` | Service health check |
+| `POST` | `/oms/employees` | `oms.employee.create` | `201` | Create Auth user + OMS employee (+ optional ACM role) |
+| `GET` | `/oms/employees` | `oms.employee.list` | `200` | List all employees |
+| `GET` | `/oms/employees/me` | Authenticated user | `200` | Get current user's Auth identity & OMS employee profile |
+| `GET` | `/oms/employees/{user_id}` | `oms.employee.read` | `200` | Read employee detail (with departments & family members) |
+| `PATCH` | `/oms/employees/{user_id}` | `oms.employee.update` | `200` | Update employee fields & department memberships |
+| `DELETE` | `/oms/employees/{user_id}` | `oms.employee.delete` | `204` | Delete OMS employee record |
+| `POST` | `/oms/employees/{user_id}/family-members` | `oms.family_member.create` | `201` | Add a family member to an employee |
+| `GET` | `/oms/employees/{user_id}/family-members` | `oms.family_member.list` | `200` | List family members of an employee |
+| `PATCH` | `/oms/employees/{user_id}/family-members/{member_id}` | `oms.family_member.update` | `200` | Update an employee's family member |
+| `DELETE` | `/oms/employees/{user_id}/family-members/{member_id}` | `oms.family_member.delete` | `204` | Delete an employee's family member |
+| `POST` | `/oms/departments` | `oms.department.create` | `201` | Create a department (with optional categories) |
+| `GET` | `/oms/departments` | `oms.department.list` **or** `oms.department.list.all` | `200` | List own departments (`list`) or all departments (`list.all`) |
+| `GET` | `/oms/departments/{department_id}` | `oms.department.read` | `200` | Read a department and its categories |
+| `PATCH` | `/oms/departments/{department_id}` | `oms.department.update` | `200` | Update a department |
+| `DELETE` | `/oms/departments/{department_id}` | `oms.department.delete` | `204` | Delete a department (cascades categories) |
+| `POST` | `/oms/departments/{department_id}/categories` | `oms.category.create` | `201` | Create a category in a department |
+| `GET` | `/oms/departments/{department_id}/categories` | `oms.category.list` **or** `oms.category.list.all` | `200` | List categories in own department (`list`) or any department (`list.all`) |
+| `GET` | `/oms/departments/{department_id}/categories/{category_id}` | `oms.category.read` | `200` | Read a category in a department |
+| `PATCH` | `/oms/departments/{department_id}/categories/{category_id}` | `oms.category.update` | `200` | Update a category in a department |
+| `DELETE` | `/oms/departments/{department_id}/categories/{category_id}` | `oms.category.delete` | `204` | Delete a category in a department |
+
+---
+
+## Health
+
+### `GET /oms/health`
+
+- **Auth**: None
+- **Response (`200 OK`)**:
+
+```json
+{
+  "status": "ok",
+  "module": "oms"
+}
+```
+
+---
+
+## Employees
+
+### `POST /oms/employees`
+
+Creates an Auth account in `os-auth`, creates the OMS `Employee` record keyed by Auth's `user_id` UUID, optionally links `department_ids` and `family_members`, and optionally assigns an ACM role (`role_id`). Compensates by deleting the Auth user (and OMS employee) if a downstream step fails.
+
+- **Permission**: `oms.employee.create`
+- **Request Payload (`EmployeeCreateRequest`)**:
+
+```json
+{
+  "email": "ada@example.com",
+  "username": "Ada Lovelace",
+  "password": "strong-password-123",
+  "send_verification_otp": false,
+  "role_id": "af36082b-c042-40f4-9f04-2f021932819a",
+  "employee_id": "EMP-001",
+  "interview_date": "2026-12-01T10:00:00",
+  "first_name": "Ada",
+  "middle_name": null,
+  "last_name": "Lovelace",
+  "gender": "female",
+  "contact_no": "9876543210",
+  "alt_contact_no": null,
+  "date_of_birth": "1995-05-10",
+  "pan": "ABCDE1234F",
+  "aadhar": "123456789012",
+  "current_address": "123 Street, City",
+  "permanent_address": "123 Street, City",
+  "bank_name": "Example Bank",
+  "bank_account_no": "000111222333",
+  "bank_ifsc": "EXAM0001234",
+  "qualifications": ["B.Tech"],
+  "passout_year": 2017,
+  "experience_years": "5.50",
+  "last_salary": "1200000.00",
+  "skills": ["Python", "FastAPI"],
+  "designation": "Senior Engineer",
+  "location": "Remote",
+  "date_of_joining": "2026-12-07",
+  "date_of_leaving": null,
+  "is_active": true,
+  "is_tms_user": false,
+  "department_ids": [1],
+  "family_members": [
+    {
+      "member_name": "Byron",
+      "relation": "Father",
+      "date_of_birth": "1965-01-22",
+      "age": 61,
+      "occupation": "Retired"
+    }
+  ]
+}
+```
+
+- **Required fields**: `email` (valid email), `password` (8–128 chars), `first_name` (1–255 chars), `last_name` (1–255 chars).
+- **`gender` enum**: `"male"` | `"female"` | `"other"` | `null`.
+- **`username`**: optional; defaults to `"{first_name} {last_name}"`.
+- **Encrypted at rest**: `pan`, `aadhar`, `bank_name`, `bank_account_no`, `bank_ifsc`.
+- **Response (`201 Created` — `EmployeeCreateResponse`)**:
+
+```json
+{
+  "user_id": "a91afeb0-5d33-4a3d-9161-0209592de0b1",
+  "email": "ada@example.com",
+  "username": "Ada Lovelace",
+  "employee_id": "EMP-001",
+  "first_name": "Ada",
+  "middle_name": null,
+  "last_name": "Lovelace",
+  "gender": "female",
+  "designation": "Senior Engineer",
+  "location": "Remote",
+  "is_active": true,
+  "is_tms_user": false,
+  "role_id": "af36082b-c042-40f4-9f04-2f021932819a",
+  "department_ids": [1]
+}
+```
+
+- **Errors**: `400` (Auth error / invalid ACM `role_id`), `404` (unknown `department_ids`), `409` (duplicate `employee_id`), `503` (OTP email delivery failure when `send_verification_otp=true`).
+
+---
+
+### `GET /oms/employees`
+
+- **Permission**: `oms.employee.list`
+- **Response (`200 OK`)**:
+
+```json
+{
+  "requested_by": "a91afeb0-5d33-4a3d-9161-0209592de0b1",
+  "employees": [
+    {
+      "user_id": "a91afeb0-5d33-4a3d-9161-0209592de0b1",
+      "employee_id": "EMP-001",
+      "first_name": "Ada",
+      "last_name": "Lovelace",
+      "designation": "Senior Engineer",
+      "is_active": true
+    }
+  ]
+}
+```
+
+---
+
+### `GET /oms/employees/me`
+
+- **Auth**: Verified Auth bearer token (no specific ACM permission required).
+- **Response (`200 OK`)**:
+
+```json
+{
+  "user_id": "a91afeb0-5d33-4a3d-9161-0209592de0b1",
+  "username": "admin",
+  "email": "divyanjaykar@gmail.com",
+  "employee": {
+    "employee_id": "EMP-001",
+    "first_name": "Ada",
+    "last_name": "Lovelace",
+    "designation": "Senior Engineer",
+    "is_active": true
+  }
+}
+```
+
+*(If the Auth user has no OMS employee record, `"employee"` is `null`.)*
+
+---
+
+### `GET /oms/employees/{user_id}`
+
+- **Permission**: `oms.employee.read`
+- **Path Parameter**: `user_id` (`UUID`)
+- **Response (`200 OK` — `EmployeeDetailResponse`)**:
+
+```json
+{
+  "user_id": "a91afeb0-5d33-4a3d-9161-0209592de0b1",
+  "employee_id": "EMP-001",
+  "interview_date": "2026-12-01T10:00:00",
+  "first_name": "Ada",
+  "middle_name": null,
+  "last_name": "Lovelace",
+  "gender": "female",
+  "contact_no": "9876543210",
+  "alt_contact_no": null,
+  "date_of_birth": "1995-05-10",
+  "current_address": "123 Street, City",
+  "permanent_address": "123 Street, City",
+  "qualifications": ["B.Tech"],
+  "passout_year": 2017,
+  "experience_years": "5.50",
+  "last_salary": "1200000.00",
+  "skills": ["Python", "FastAPI"],
+  "designation": "Senior Engineer",
+  "location": "Remote",
+  "date_of_joining": "2026-12-07",
+  "date_of_leaving": null,
+  "is_active": true,
+  "is_tms_user": false,
+  "department_ids": [1],
+  "family_members": [
+    {
+      "id": 1,
+      "employee_user_id": "a91afeb0-5d33-4a3d-9161-0209592de0b1",
+      "member_name": "Byron",
+      "relation": "Father",
+      "date_of_birth": "1965-01-22",
+      "age": 61,
+      "occupation": "Retired"
+    }
+  ]
+}
+```
+
+---
+
+### `PATCH /oms/employees/{user_id}`
+
+- **Permission**: `oms.employee.update`
+- **Path Parameter**: `user_id` (`UUID`)
+- **Request Payload (`EmployeeUpdateRequest`)**: All fields optional (partial update). Passing `department_ids` replaces the employee's department list.
+
+```json
+{
+  "designation": "Staff Engineer",
+  "location": "Hybrid",
+  "is_active": true,
+  "department_ids": [1, 2]
+}
+```
+
+- **Response (`200 OK`)**: `EmployeeDetailResponse` (same schema as `GET /oms/employees/{user_id}`).
+- **Errors**: `404` (employee or any `department_ids` not found), `409` (duplicate `employee_id`).
+
+---
+
+### `DELETE /oms/employees/{user_id}`
+
+Deletes the OMS employee record (cascades `family_members` and `employee_departments` rows). Does not delete the Auth user.
+
+- **Permission**: `oms.employee.delete`
+- **Path Parameter**: `user_id` (`UUID`)
+- **Response**: `204 No Content`
+
+---
+
+## Family Members
+
+### `POST /oms/employees/{user_id}/family-members`
+
+- **Permission**: `oms.family_member.create`
+- **Path Parameter**: `user_id` (`UUID`)
+- **Request Payload (`FamilyMemberCreate`)**:
+
+```json
+{
+  "member_name": "Byron",
+  "relation": "Father",
+  "date_of_birth": "1965-01-22",
+  "age": 61,
+  "occupation": "Retired"
+}
+```
+
+- **Response (`201 Created` — `FamilyMemberResponse`)**:
+
+```json
+{
+  "id": 1,
+  "employee_user_id": "a91afeb0-5d33-4a3d-9161-0209592de0b1",
+  "member_name": "Byron",
+  "relation": "Father",
+  "date_of_birth": "1965-01-22",
+  "age": 61,
+  "occupation": "Retired"
+}
+```
+
+---
+
+### `GET /oms/employees/{user_id}/family-members`
+
+- **Permission**: `oms.family_member.list`
+- **Path Parameter**: `user_id` (`UUID`)
+- **Response (`200 OK`)**: `list[FamilyMemberResponse]`
+
+---
+
+### `PATCH /oms/employees/{user_id}/family-members/{member_id}`
+
+- **Permission**: `oms.family_member.update`
+- **Path Parameters**: `user_id` (`UUID`), `member_id` (`int`)
+- **Request Payload (`FamilyMemberUpdate`)**: Any subset of `member_name`, `relation`, `date_of_birth`, `age`, `occupation`.
+- **Response (`200 OK`)**: `FamilyMemberResponse`
+
+---
+
+### `DELETE /oms/employees/{user_id}/family-members/{member_id}`
+
+- **Permission**: `oms.family_member.delete`
+- **Path Parameters**: `user_id` (`UUID`), `member_id` (`int`)
+- **Response**: `204 No Content`
+
+---
+
+## Departments
+
+### `POST /oms/departments`
+
+- **Permission**: `oms.department.create`
+- **Request Payload (`DepartmentCreate`)**:
+
+```json
+{
+  "name": "Engineering",
+  "categories": [
+    {
+      "name": "Backend",
+      "description": "APIs and services"
+    },
+    {
+      "name": "Frontend",
+      "description": "Web applications"
+    }
+  ]
+}
+```
+
+- **Response (`201 Created` — `DepartmentResponse`)**:
+
+```json
+{
+  "id": 1,
+  "name": "Engineering",
+  "categories": [
+    {
+      "id": 1,
+      "department_id": 1,
+      "name": "Backend",
+      "description": "APIs and services"
+    },
+    {
+      "id": 2,
+      "department_id": 1,
+      "name": "Frontend",
+      "description": "Web applications"
+    }
+  ]
+}
+```
+
+- **Errors**: `409` (duplicate department name or duplicate category name within the department).
+
+---
+
+### `GET /oms/departments`
+
+- **Permission**: `oms.department.list` **or** `oms.department.list.all` (`ANY`)
+  - With `oms.department.list.all`: returns **all** departments.
+  - With only `oms.department.list`: returns **only** departments linked to the authenticated user in `employee_departments`.
+- **Response (`200 OK`)**:
+
+```json
+{
+  "requested_by": "a91afeb0-5d33-4a3d-9161-0209592de0b1",
+  "departments": [
+    {
+      "id": 1,
+      "name": "Engineering",
+      "categories": [
+        {
+          "id": 1,
+          "department_id": 1,
+          "name": "Backend",
+          "description": "APIs and services"
+        }
+      ]
+    }
+  ]
+}
+```
+
+---
+
+### `GET /oms/departments/{department_id}`
+
+- **Permission**: `oms.department.read`
+- **Path Parameter**: `department_id` (`int`)
+- **Response (`200 OK`)**: `DepartmentResponse`
+
+---
+
+### `PATCH /oms/departments/{department_id}`
+
+- **Permission**: `oms.department.update`
+- **Path Parameter**: `department_id` (`int`)
+- **Request Payload (`DepartmentUpdate`)**:
+
+```json
+{
+  "name": "Platform Engineering"
+}
+```
+
+- **Response (`200 OK`)**: `DepartmentResponse`
+- **Errors**: `404` (department not found), `409` (duplicate department name).
+
+---
+
+### `DELETE /oms/departments/{department_id}`
+
+Deletes the department and cascades its `categories` and `employee_departments` rows.
+
+- **Permission**: `oms.department.delete`
+- **Path Parameter**: `department_id` (`int`)
+- **Response**: `204 No Content`
+
+---
+
+## Categories
+
+### `POST /oms/departments/{department_id}/categories`
+
+- **Permission**: `oms.category.create`
+- **Path Parameter**: `department_id` (`int`)
+- **Request Payload (`CategoryCreate`)**:
+
+```json
+{
+  "name": "DevOps",
+  "description": "CI/CD and infrastructure"
+}
+```
+
+- **Response (`201 Created` — `CategoryResponse`)**:
+
+```json
+{
+  "id": 3,
+  "department_id": 1,
+  "name": "DevOps",
+  "description": "CI/CD and infrastructure"
+}
+```
+
+- **Errors**: `404` (department not found), `409` (category name already exists in this department).
+
+---
+
+### `GET /oms/departments/{department_id}/categories`
+
+- **Permission**: `oms.category.list` **or** `oms.category.list.all` (`ANY`)
+  - With `oms.category.list.all`: returns categories for any department.
+  - With only `oms.category.list`: requires the authenticated user to belong to `department_id` in `employee_departments` (otherwise returns `403 Forbidden`).
+- **Path Parameter**: `department_id` (`int`)
+- **Response (`200 OK`)**: `list[CategoryResponse]`
+
+---
+
+### `GET /oms/departments/{department_id}/categories/{category_id}`
+
+- **Permission**: `oms.category.read`
+- **Path Parameters**: `department_id` (`int`), `category_id` (`int`)
+- **Response (`200 OK`)**: `CategoryResponse`
+
+---
+
+### `PATCH /oms/departments/{department_id}/categories/{category_id}`
+
+- **Permission**: `oms.category.update`
+- **Path Parameters**: `department_id` (`int`), `category_id` (`int`)
+- **Request Payload (`CategoryUpdate`)**:
+
+```json
+{
+  "name": "Platform Ops",
+  "description": "Cloud and CI/CD"
+}
+```
+
+- **Response (`200 OK`)**: `CategoryResponse`
+- **Errors**: `404` (category not found in department), `409` (duplicate category name in department).
+
+---
+
+### `DELETE /oms/departments/{department_id}/categories/{category_id}`
+
+- **Permission**: `oms.category.delete`
+- **Path Parameters**: `department_id` (`int`), `category_id` (`int`)
+- **Response**: `204 No Content`
