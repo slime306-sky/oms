@@ -8,11 +8,11 @@ from os_oms.model.employee import Gender
 
 
 class FamilyMemberCreate(BaseModel):
-    member_name: str | None = Field(default=None, max_length=150)
-    relation: str | None = Field(default=None, max_length=50)
-    date_of_birth: date | None = None
-    age: int | None = None
-    occupation: str | None = Field(default=None, max_length=100)
+    member_name: str = Field(min_length=1, max_length=150)
+    relation: str = Field(min_length=1, max_length=50)
+    date_of_birth: date
+    age: int = Field(ge=0)
+    occupation: str = Field(min_length=1, max_length=100)
 
 
 class FamilyMemberUpdate(BaseModel):
@@ -38,50 +38,50 @@ class FamilyMemberResponse(BaseModel):
 class EmployeeCreateRequest(BaseModel):
     # Auth identity fields
     email: EmailStr
-    username: str | None = Field(default=None, min_length=1, max_length=150)
-    password: str = Field(min_length=8, max_length=128)
-    send_verification_otp: bool = False
+    username: str = Field(min_length=1, max_length=150)
+    password: str | None = Field(default=None, min_length=8, max_length=128)
+    send_verification_otp: bool = True
 
-    # Optional ACM role assignment
-    role_id: UUID | None = None
+    # ACM role assignment
+    role_id: UUID
 
     # Employee fields
-    interview_date: datetime | None = None
+    interview_date: datetime
     first_name: str = Field(min_length=1, max_length=255)
-    middle_name: str | None = Field(default=None, max_length=255)
+    middle_name: str = Field(min_length=1, max_length=255)
     last_name: str = Field(min_length=1, max_length=255)
-    gender: Gender | None = None
+    gender: Gender
 
-    contact_no: str | None = Field(default=None, max_length=15)
-    alt_contact_no: str | None = Field(default=None, max_length=15)
-    date_of_birth: date | None = None
+    contact_no: str = Field(min_length=1, max_length=15)
+    alt_contact_no: str = Field(min_length=1, max_length=15)
+    date_of_birth: date
 
-    pan: str | None = None
-    aadhar: str | None = None
+    pan: str = Field(min_length=1)
+    aadhar: str = Field(min_length=1)
 
-    current_address: str | None = None
-    permanent_address: str | None = None
+    current_address: str = Field(min_length=1)
+    permanent_address: str = Field(min_length=1)
 
-    bank_name: str | None = None
-    bank_account_no: str | None = None
-    bank_ifsc: str | None = None
+    bank_name: str = Field(min_length=1)
+    bank_account_no: str = Field(min_length=1)
+    bank_ifsc: str = Field(min_length=1)
 
-    qualifications: list[str] | None = None
-    passout_year: int | None = None
-    experience_years: Decimal | None = None
-    last_salary: Decimal | None = None
-    skills: list[str] | None = None
+    qualifications: list[str] = Field(min_length=1)
+    passout_year: int
+    experience_years: Decimal
+    last_salary: Decimal
+    skills: list[str] = Field(min_length=1)
 
-    designation: str | None = Field(default=None, max_length=100)
-    location: str | None = Field(default=None, max_length=100)
-    date_of_joining: date | None = None
+    designation: str = Field(min_length=1, max_length=100)
+    location: str = Field(min_length=1, max_length=100)
+    date_of_joining: date
     date_of_leaving: date | None = None
 
     is_active: bool = True
     is_tms_user: bool = False
 
-    department_ids: list[int] = Field(default_factory=list)
-    family_members: list[FamilyMemberCreate] = Field(default_factory=list)
+    department_ids: list[int] = Field(min_length=1)
+    family_members: list[FamilyMemberCreate] = Field(min_length=1)
 
 
 class EmployeeCreateResponse(BaseModel):

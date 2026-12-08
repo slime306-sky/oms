@@ -158,21 +158,67 @@ async def test_create_employee_with_auth_and_acm(monkeypatch) -> None:
     app.dependency_overrides[get_acm_db] = override_acm_db
     app.dependency_overrides[get_current_user] = lambda: _FakeUser(caller_user_id)
 
+    sent_emails: list[dict] = []
+    sent_otps: list[str] = []
+
+    monkeypatch.setattr(
+        employee_service_module,
+        "_send_employee_credentials_email",
+        lambda email, username, password, employee_id: sent_emails.append(
+            {
+                "email": email,
+                "username": username,
+                "password": password,
+                "employee_id": employee_id,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        employee_service_module,
+        "issue_email_otp",
+        lambda _auth_db, user_id: sent_otps.append(str(user_id)),
+    )
+
     try:
         client = TestClient(app)
         response = client.post(
             "/oms/employees",
             json={
                 "email": "ada@example.com",
-                "password": "strong-password-123",
+                "username": "Ada Lovelace",
                 "role_id": str(target_role_id),
+                "interview_date": "2026-12-01T10:00:00Z",
                 "first_name": "Ada",
+                "middle_name": "Augusta",
                 "last_name": "Lovelace",
                 "gender": "female",
+                "contact_no": "9876543210",
+                "alt_contact_no": "9876543211",
+                "date_of_birth": "1995-12-10",
+                "pan": "ABCDE1234F",
+                "aadhar": "123456789012",
+                "current_address": "10 Downing Street",
+                "permanent_address": "10 Downing Street",
+                "bank_name": "State Bank",
+                "bank_account_no": "1234567890",
+                "bank_ifsc": "SBIN0001234",
+                "qualifications": ["B.Tech"],
+                "passout_year": 2017,
+                "experience_years": "5.50",
+                "last_salary": "120000.00",
+                "skills": ["Python", "FastAPI"],
+                "designation": "Engineer",
+                "location": "Ahmedabad",
                 "date_of_joining": "2026-12-08",
                 "department_ids": [dept_id],
                 "family_members": [
-                    {"member_name": "Byron", "relation": "Father"},
+                    {
+                        "member_name": "Byron",
+                        "relation": "Father",
+                        "date_of_birth": "1965-01-01",
+                        "age": 60,
+                        "occupation": "Poet",
+                    },
                 ],
             },
         )
@@ -184,19 +230,24 @@ async def test_create_employee_with_auth_and_acm(monkeypatch) -> None:
         assert data["employee_id"] == f"LAOPE1226{expected_tail}"
         assert data["role_id"] == str(target_role_id)
         assert data["department_ids"] == [dept_id]
+        assert len(sent_otps) == 1
+        assert len(sent_emails) == 1
+        assert sent_emails[0]["email"] == "ada@example.com"
+        assert sent_emails[0]["employee_id"] == data["employee_id"]
+        assert len(sent_emails[0]["password"]) >= 12
 
-        # Missing department -> 400
-        no_dept_resp = client.post(
+        # Missing required fields -> 422
+        missing_fields_resp = client.post(
             "/oms/employees",
             json={
-                "email": "nodept@example.com",
+                "email": "incomplete@example.com",
                 "password": "strong-password-123",
                 "first_name": "No",
-                "last_name": "Dept",
+                "last_name": "Details",
                 "department_ids": [],
             },
         )
-        assert no_dept_resp.status_code == 400
+        assert missing_fields_resp.status_code == 422
     finally:
         app.dependency_overrides.clear()
         await oms_engine.dispose()

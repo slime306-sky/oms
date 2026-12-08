@@ -1,9 +1,13 @@
+import os
+import secrets
+import string
 from datetime import date
 from uuid import UUID
 
+import kathayati
 from fastapi import HTTPException, status
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -18,12 +22,54 @@ from os_oms.model.family_member import FamilyMember
 from os_oms.schema.employees import EmployeeCreateRequest, EmployeeCreateResponse
 
 
+def _generate_random_password(length: int = 12) -> str:
+    """Generate a cryptographically random password meeting complexity rules."""
+    upper = string.ascii_uppercase
+    lower = string.ascii_lowercase
+    digits = string.digits
+    symbols = "!@#$%^&*"
+    all_chars = upper + lower + digits + symbols
+    chars = [
+        secrets.choice(upper),
+        secrets.choice(lower),
+        secrets.choice(digits),
+        secrets.choice(symbols),
+        *(secrets.choice(all_chars) for _ in range(max(length - 4, 4))),
+    ]
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
+def _send_employee_credentials_email(
+    email: str,
+    username: str,
+    password: str,
+    employee_id: str,
+) -> None:
+    """Queue an email with the employee's generated login password."""
+    template = os.getenv("OMS_CREDENTIALS_EMAIL_TEMPLATE", "oms-employee-credentials")
+    try:
+        kathayati.notify(
+            template=template,
+            channel="resend",
+            recipient=email,
+            data={
+                "username": username,
+                "password": password,
+                "employee_id": employee_id,
+            },
+            save_history=False,
+        )
+    except (kathayati.NotifyError, SQLAlchemyError, OSError, ValueError) as error:
+        raise EmailDeliveryError("Employee credentials email could not be queued.") from error
+
+
 def _register_auth_user(
     email: str,
     username: str,
     password: str,
     *,
-    send_verification_otp: bool = False,
+    send_verification_otp: bool = True,
 ) -> Identity:
     service = AuthService()
     with AuthSessionLocal() as auth_db:
@@ -82,12 +128,14 @@ async def create_employee_with_auth(
         )
     departments = [dept_by_id[dept_id] for dept_id in unique_dept_ids]
 
+    raw_password = payload.password or _generate_random_password()
+
     try:
         identity = await run_in_threadpool(
             _register_auth_user,
             str(payload.email),
             username,
-            payload.password,
+            raw_password,
             send_verification_otp=payload.send_verification_otp,
         )
     except AuthError as error:
@@ -103,6 +151,22 @@ async def create_employee_with_auth(
         departments,
         payload.date_of_joining,
     )
+
+    if payload.password is None:
+        try:
+            await run_in_threadpool(
+                _send_employee_credentials_email,
+                str(payload.email),
+                username,
+                raw_password,
+                generated_employee_id,
+            )
+        except EmailDeliveryError as error:
+            await run_in_threadpool(_delete_auth_user, identity.user_id)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Employee credentials email could not be delivered.",
+            ) from error
 
     employee = Employee(
         user_id=identity.user_id,
