@@ -166,10 +166,10 @@ async def test_create_employee_with_auth_and_acm(monkeypatch) -> None:
                 "email": "ada@example.com",
                 "password": "strong-password-123",
                 "role_id": str(target_role_id),
-                "employee_id": "EMP-100",
                 "first_name": "Ada",
                 "last_name": "Lovelace",
                 "gender": "female",
+                "date_of_joining": "2026-12-08",
                 "department_ids": [dept_id],
                 "family_members": [
                     {"member_name": "Byron", "relation": "Father"},
@@ -180,9 +180,23 @@ async def test_create_employee_with_auth_and_acm(monkeypatch) -> None:
         data = response.json()
         assert data["email"] == "ada@example.com"
         assert data["username"] == "Ada Lovelace"
-        assert data["employee_id"] == "EMP-100"
+        expected_tail = str(data["user_id"]).replace("-", "")[-4:].upper()
+        assert data["employee_id"] == f"LAOPE1226{expected_tail}"
         assert data["role_id"] == str(target_role_id)
         assert data["department_ids"] == [dept_id]
+
+        # Missing department -> 400
+        no_dept_resp = client.post(
+            "/oms/employees",
+            json={
+                "email": "nodept@example.com",
+                "password": "strong-password-123",
+                "first_name": "No",
+                "last_name": "Dept",
+                "department_ids": [],
+            },
+        )
+        assert no_dept_resp.status_code == 400
     finally:
         app.dependency_overrides.clear()
         await oms_engine.dispose()

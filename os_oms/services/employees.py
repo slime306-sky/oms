@@ -1,3 +1,4 @@
+from datetime import date
 from uuid import UUID
 
 from fastapi import HTTPException, status
@@ -38,26 +39,48 @@ def _delete_auth_user(user_id: UUID) -> None:
         service.delete_user(auth_db, user_id)
 
 
+def generate_employee_id(
+    user_id: UUID,
+    departments: list[Department],
+    date_of_joining: date | None = None,
+) -> str:
+    """Generate an employee ID in the format LA<DEPT3><MMYY><ID4>."""
+    if not departments:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot generate employee ID without a department.",
+        )
+    dept_code = departments[0].name[:3].upper()
+    join_date = date_of_joining or date.today()
+    mmyy = join_date.strftime("%m%y")
+    id_tail = str(user_id).replace("-", "")[-4:].upper()
+    return f"LA{dept_code}{mmyy}{id_tail}"
+
+
 async def create_employee_with_auth(
     db: AsyncSession,
     payload: EmployeeCreateRequest,
 ) -> EmployeeCreateResponse:
     """Create an Auth identity, an OMS Employee record, and optionally an ACM role assignment."""
+    if not payload.department_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot generate employee ID without a department.",
+        )
+
     username = payload.username or f"{payload.first_name} {payload.last_name}".strip()
 
-    departments: list[Department] = []
-    if payload.department_ids:
-        result = await db.execute(
-            select(Department).where(Department.id.in_(payload.department_ids))
+    unique_dept_ids = list(dict.fromkeys(payload.department_ids))
+    result = await db.execute(select(Department).where(Department.id.in_(unique_dept_ids)))
+    fetched_departments = list(result.scalars().all())
+    dept_by_id = {dept.id: dept for dept in fetched_departments}
+    missing_ids = [dept_id for dept_id in unique_dept_ids if dept_id not in dept_by_id]
+    if missing_ids:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Departments not found: {missing_ids}",
         )
-        departments = list(result.scalars().all())
-        found_ids = {dept.id for dept in departments}
-        missing_ids = [dept_id for dept_id in payload.department_ids if dept_id not in found_ids]
-        if missing_ids:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Departments not found: {missing_ids}",
-            )
+    departments = [dept_by_id[dept_id] for dept_id in unique_dept_ids]
 
     try:
         identity = await run_in_threadpool(
@@ -75,9 +98,15 @@ async def create_employee_with_auth(
             detail="Verification email could not be delivered.",
         ) from error
 
+    generated_employee_id = generate_employee_id(
+        identity.user_id,
+        departments,
+        payload.date_of_joining,
+    )
+
     employee = Employee(
         user_id=identity.user_id,
-        employee_id=payload.employee_id,
+        employee_id=generated_employee_id,
         interview_date=payload.interview_date,
         first_name=payload.first_name,
         middle_name=payload.middle_name,

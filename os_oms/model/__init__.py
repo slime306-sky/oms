@@ -1,5 +1,7 @@
 from os_oms.model.base import Base
 from os_oms.model.category import Category
+from os_oms.model.customer import Customer
+from os_oms.model.dar import DarEntry, DarSalesEntry, DarTaskEntry, DarType, SalesLeadType
 from os_oms.model.department import Department, employee_departments
 from os_oms.model.employee import Employee, Gender
 from os_oms.model.family_member import FamilyMember
@@ -7,9 +9,15 @@ from os_oms.model.family_member import FamilyMember
 __all__ = [
     "Base",
     "Category",
+    "Customer",
+    "DarEntry",
+    "DarSalesEntry",
+    "DarTaskEntry",
+    "DarType",
     "Department",
     "Employee",
     "FamilyMember",
     "Gender",
+    "SalesLeadType",
     "employee_departments",
 ]

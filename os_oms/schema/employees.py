@@ -46,7 +46,6 @@ class EmployeeCreateRequest(BaseModel):
     role_id: UUID | None = None
 
     # Employee fields
-    employee_id: str | None = None
     interview_date: datetime | None = None
     first_name: str = Field(min_length=1, max_length=255)
     middle_name: str | None = Field(default=None, max_length=255)

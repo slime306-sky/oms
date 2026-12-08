@@ -4,7 +4,7 @@ import uuid
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-from os_oms.routes import departments_router, employees_router
+from os_oms.routes import dar_router, departments_router, employees_router
 
 
 def create_app() -> FastAPI:
@@ -16,7 +16,7 @@ def create_app() -> FastAPI:
     ]
 
     if not allowed_origins and os.getenv("APP_ENV") != "production":
-        allowed_origins = ["http://localhost:3000"]
+        allowed_origins = ["http://localhost:3000","http://localhost:5173"]
 
     application.add_middleware(
         CORSMiddleware,
@@ -48,6 +48,7 @@ def create_app() -> FastAPI:
 
     application.include_router(employees_router)
     application.include_router(departments_router)
+    application.include_router(dar_router)
     return application
 
 
