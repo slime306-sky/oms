@@ -1,0 +1,98 @@
+from enum import Enum
+
+from sqlalchemy import (
+    JSON,
+    Column,
+    Date,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy import Enum as SQLEnum
+from sqlalchemy.orm import relationship
+from sqlalchemy.types import Uuid
+
+from os_oms.model.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+
+
+class WorkRecordStatus(str, Enum):
+    ACTIVE = "active"
+    COMPLETED = "completed"
+
+
+class WorkVerificationStatus(str, Enum):
+    NOT_REQUESTED = "not_requested"
+    PENDING = "pending"
+    VERIFIED = "verified"
+    MISSED = "missed"
+
+
+class WorkRecord(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """Single-table work recorder storing sessions, durations, activity checks, and proof metadata."""
+
+    __tablename__ = "work_records"
+    __table_args__ = (
+        UniqueConstraint(
+            "employee_id",
+            "work_date",
+            "session_no",
+            name="uq_work_records_employee_date_session_no",
+        ),
+    )
+
+    employee_id = Column(
+        Uuid,
+        ForeignKey("employees.user_id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    work_date = Column(Date, nullable=False, index=True)
+    session_no = Column(Integer, nullable=False)
+    status = Column(
+        SQLEnum(WorkRecordStatus, name="work_record_status"),
+        nullable=False,
+        default=WorkRecordStatus.ACTIVE,
+        index=True,
+    )
+
+    # Optional context & DAR link
+    title = Column(String(255), nullable=True)
+    notes = Column(Text, nullable=True)
+    dar_entry_id = Column(
+        Uuid,
+        ForeignKey("dar_entries.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    # Clock-in / clock-out & persisted hours/minutes
+    clock_in_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    clock_out_at = Column(DateTime(timezone=True), nullable=True)
+    duration_hours = Column(Integer, nullable=True)
+    duration_minutes = Column(Integer, nullable=True)
+    total_minutes = Column(Integer, nullable=True)
+
+    # Active-working link verification state & full ping history (all in this single table)
+    verification_status = Column(
+        SQLEnum(WorkVerificationStatus, name="work_verification_status"),
+        nullable=False,
+        default=WorkVerificationStatus.NOT_REQUESTED,
+        index=True,
+    )
+    active_verification_token_hash = Column(String(128), nullable=True, index=True)
+    active_verification_expires_at = Column(DateTime(timezone=True), nullable=True)
+    last_verified_at = Column(DateTime(timezone=True), nullable=True)
+    activity_checks = Column(JSON, nullable=False, default=list)
+
+    # Server-stored proof files/photos metadata (all in this single table)
+    proof_attachments = Column(JSON, nullable=False, default=list)
+
+    # Audit columns
+    created_by = Column(Uuid, nullable=False)
+    updated_by = Column(Uuid, nullable=True)
+
+    employee = relationship("Employee")
+    dar_entry = relationship("DarEntry")

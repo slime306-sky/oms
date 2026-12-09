@@ -4,7 +4,12 @@ import uuid
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-from os_oms.routes import dar_router, departments_router, employees_router
+from os_oms.routes import (
+    dar_router,
+    departments_router,
+    employees_router,
+    work_records_router,
+)
 
 
 def create_app() -> FastAPI:
@@ -49,6 +54,7 @@ def create_app() -> FastAPI:
     application.include_router(employees_router)
     application.include_router(departments_router)
     application.include_router(dar_router)
+    application.include_router(work_records_router)
     return application
 
 

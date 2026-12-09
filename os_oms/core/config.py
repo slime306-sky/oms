@@ -11,6 +11,25 @@ class Settings(BaseSettings):
         default=None,
         validation_alias="OMS_ENCRYPTION_KEY",
     )
+    work_proof_storage_dir: str = Field(
+        default="./uploads/work_proofs",
+        validation_alias="OMS_WORK_PROOF_STORAGE_DIR",
+    )
+    work_proof_max_file_size_bytes: int = Field(
+        default=10 * 1024 * 1024,
+        ge=1,
+        validation_alias="OMS_WORK_PROOF_MAX_FILE_SIZE_BYTES",
+    )
+    work_verification_base_url: str = Field(
+        default="/oms/work-records/verify",
+        validation_alias="OMS_WORK_VERIFICATION_BASE_URL",
+    )
+    work_verification_default_ttl_minutes: int = Field(
+        default=15,
+        ge=1,
+        le=240,
+        validation_alias="OMS_WORK_VERIFICATION_DEFAULT_TTL_MINUTES",
+    )
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),

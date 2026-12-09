@@ -42,6 +42,19 @@ Order Management System (`os-oms`) HTTP API contract.
 | `GET` | `/oms/departments/{department_id}/categories/{category_id}` | `oms.category.read` | `200` | Read a category in a department |
 | `PATCH` | `/oms/departments/{department_id}/categories/{category_id}` | `oms.category.update` | `200` | Update a category in a department |
 | `DELETE` | `/oms/departments/{department_id}/categories/{category_id}` | `oms.category.delete` | `204` | Delete a category in a department |
+| `POST` | `/oms/work-records/clock-in` | `oms.work_record.create` | `201` | Clock in to start a work recorder session |
+| `GET` | `/oms/work-records/active` | `oms.work_record.list` **or** `oms.work_record.list.all` | `200` | Get current active work session (or `null`) |
+| `GET` | `/oms/work-records` | `oms.work_record.list` **or** `oms.work_record.list.all` | `200` | List work records with filters |
+| `GET` | `/oms/work-records/{record_id}` | `oms.work_record.read` | `200` | Read a single work record with activity checks and proof metadata |
+| `PATCH` | `/oms/work-records/{record_id}` | `oms.work_record.update` | `200` | Update title, notes, or linked DAR entry |
+| `POST` | `/oms/work-records/{record_id}/clock-out` | `oms.work_record.update` | `200` | Clock out and persist hours & minutes worked |
+| `POST` | `/oms/work-records/{record_id}/verification-link` | `oms.work_record.verify.send` | `201` | Generate (and optionally email via Kathayati) an active-working check link |
+| `GET` | `/oms/work-records/verify/{token}` | None (token-verified) | `200` | Confirm active working by opening the verification link |
+| `POST` | `/oms/work-records/verify/{token}` | None (token-verified) | `200` | Confirm active working with an optional note |
+| `POST` | `/oms/work-records/{record_id}/proofs` | `oms.work_record.update` | `201` | Upload one or more proof files/photos to server storage |
+| `GET` | `/oms/work-records/{record_id}/proofs/{proof_id}` | `oms.work_record.read` | `200` | Download/view an uploaded proof file |
+| `DELETE` | `/oms/work-records/{record_id}/proofs/{proof_id}` | `oms.work_record.update` | `200` | Delete an uploaded proof file from server storage and metadata |
+| `DELETE` | `/oms/work-records/{record_id}` | `oms.work_record.delete` | `204` | Delete a work record and its uploaded proof files |
 
 ---
 
@@ -515,3 +528,80 @@ Deletes the department and cascades its `categories` and `employee_departments` 
 - **Permission**: `oms.category.delete`
 - **Path Parameters**: `department_id` (`int`), `category_id` (`int`)
 - **Response**: `204 No Content`
+
+---
+
+## Work Recorder (Single Table: `work_records`)
+
+All work session data—clock-in/out timestamps, hours & minutes worked, active-working verification ping history, and server-stored proof file metadata—is stored in the single `work_records` table. Multiple sessions per employee per day are supported (`session_no` increments per `work_date`), while overlapping active sessions are rejected with `409 Conflict`.
+
+### `POST /oms/work-records/clock-in`
+
+- **Permission**: `oms.work_record.create` (passing another employee's `employee_id` also requires `oms.work_record.list.all`)
+- **Request Payload (`WorkClockInRequest`, all fields optional)**:
+
+```json
+{
+  "title": "Site installation & inspection",
+  "notes": "Starting morning shift",
+  "dar_entry_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+}
+```
+
+- **Response (`201 Created`)**: `WorkRecordResponse`
+- **Errors**: `403`, `404` (employee or DAR entry not found), `409` (employee already has an active session).
+
+### `POST /oms/work-records/{record_id}/clock-out`
+
+- **Permission**: `oms.work_record.update` (own record, or any record with `oms.work_record.list.all`)
+- **Request Payload (`WorkClockOutRequest`, optional)**:
+
+```json
+{
+  "notes": "Completed morning shift tasks"
+}
+```
+
+- **Response (`200 OK`)**: `WorkRecordResponse` with persisted `duration_hours`, `duration_minutes`, and `total_minutes`.
+- **Errors**: `400` (`clock_out_at` before `clock_in_at`), `403`, `404`, `409` (already clocked out).
+
+### `POST /oms/work-records/{record_id}/verification-link`
+
+- **Permission**: `oms.work_record.verify.send`
+- **Request Payload (`WorkVerificationLinkRequest`, optional)**:
+
+```json
+{
+  "expires_in_minutes": 15,
+  "recipient_email": "ada@example.com",
+  "send_email": true,
+  "note": "Mid-day active check"
+}
+```
+
+- **Response (`201 Created`)**: `WorkVerificationLinkResponse` containing `check_id`, `token`, `verification_url`, `sent_at`, `expires_at`, `email_sent`, `recipient_email`, and `email_error`.
+- **Errors**: `404` (record not found), `409` (record already completed).
+
+### `GET` / `POST /oms/work-records/verify/{token}`
+
+- **Auth**: Public single-use expiring token link
+- **Optional `POST` Payload (`WorkVerificationConfirmRequest`)**: `{"note": "At desk working on task"}`
+- **Response (`200 OK`)**: `WorkVerificationConfirmResponse`
+- **Errors**: `404` (invalid/used token), `409` (session already clocked out), `410` (link expired — check is marked `expired` / `missed`).
+
+### `POST /oms/work-records/{record_id}/proofs`
+
+- **Permission**: `oms.work_record.update` (own record, or any record with `oms.work_record.list.all`)
+- **Content-Type**: `multipart/form-data` (`files`: one or more files/photos, optional `caption` form field)
+- **Response (`201 Created`)**: Updated `WorkRecordResponse` including `proof_attachments` metadata (`id`, `original_filename`, `stored_filename`, `content_type`, `file_size`, `sha256`, `file_category`, `caption`, `uploaded_by`, `uploaded_at`, `download_url`).
+- **Errors**: `400` (empty file), `403`, `404`, `413` (exceeds `OMS_WORK_PROOF_MAX_FILE_SIZE_BYTES`).
+
+### `GET /oms/work-records/{record_id}/proofs/{proof_id}`
+
+- **Permission**: `oms.work_record.read` (own record, or any record with `oms.work_record.list.all`)
+- **Response (`200 OK`)**: Binary file download with original content type and filename.
+
+### `DELETE /oms/work-records/{record_id}/proofs/{proof_id}`
+
+- **Permission**: `oms.work_record.update` (own record, or any record with `oms.work_record.list.all`)
+- **Response (`200 OK`)**: Updated `WorkRecordResponse`.
