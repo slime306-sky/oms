@@ -30,7 +30,7 @@ def _generate_random_password(length: int = 12) -> str:
     upper = string.ascii_uppercase
     lower = string.ascii_lowercase
     digits = string.digits
-    symbols = "&@"
+    symbols = "@"
     all_chars = upper + lower + digits + symbols
     chars = [
         secrets.choice(upper),
