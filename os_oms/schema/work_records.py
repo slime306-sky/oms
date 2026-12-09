@@ -105,6 +105,7 @@ class WorkRecordResponse(BaseModel):
     duration_hours: int | None = None
     duration_minutes: int | None = None
     total_minutes: int | None = None
+    end_reason: str | None = None
     elapsed_hours: int
     elapsed_minutes: int
     elapsed_total_minutes: int

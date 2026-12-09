@@ -228,6 +228,7 @@ def serialize_work_record(
         duration_hours=record.duration_hours,
         duration_minutes=record.duration_minutes,
         total_minutes=record.total_minutes,
+        end_reason=record.end_reason,
         elapsed_hours=elapsed_hours,
         elapsed_minutes=elapsed_minutes,
         elapsed_total_minutes=elapsed_total,
@@ -401,6 +402,7 @@ async def clock_out_work_record(
     record.duration_hours = total_minutes // 60
     record.duration_minutes = total_minutes % 60
     record.status = WorkRecordStatus.COMPLETED
+    record.end_reason = "manual_clock_out"
     record.updated_by = current_user_id
 
     reconcile_activity_checks(record, now=clock_out_at, expire_all_pending=True)
@@ -849,6 +851,26 @@ async def process_due_work_record_reminders(
 
     sent_count = 0
     for record in active_records:
+        clock_in_utc = _as_utc(record.clock_in_at)
+        if current_time.date() > record.work_date or current_time - clock_in_utc >= timedelta(
+            hours=24
+        ):
+            reconcile_activity_checks(record, now=current_time, expire_all_pending=True)
+            elapsed_seconds = max(0, int((current_time - clock_in_utc).total_seconds()))
+            total_minutes = elapsed_seconds // 60
+            record.clock_out_at = current_time
+            record.total_minutes = total_minutes
+            record.duration_hours = total_minutes // 60
+            record.duration_minutes = total_minutes % 60
+            record.status = WorkRecordStatus.COMPLETED
+            record.end_reason = (
+                "verification_missed"
+                if record.verification_status == WorkVerificationStatus.MISSED
+                else "expired_24h"
+            )
+            await db.commit()
+            continue
+
         dirty = reconcile_activity_checks(record, now=current_time)
         checks = list(record.activity_checks or [])
         if any(item.get("status") == "pending" for item in checks):

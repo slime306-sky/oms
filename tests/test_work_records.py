@@ -576,9 +576,9 @@ async def test_global_reminder_settings_and_hourly_scheduler(
             assert put_resp.json()["reminder_interval_minutes"] == 60
             assert put_resp.json()["verification_ttl_minutes"] == 15
 
-            # Employee clocks in at t0
+            # Employee clocks in at t0 (60 min ago)
             env["active_user"]["id"] = env["employee_id"]
-            t0 = datetime(2026, 12, 9, 9, 0, tzinfo=UTC)
+            t0 = datetime.now(UTC).replace(second=0, microsecond=0) - timedelta(minutes=60)
             clock_in = await client.post(
                 "/oms/work-records/clock-in",
                 json={"clock_in_at": t0.isoformat()},
@@ -614,10 +614,10 @@ async def test_global_reminder_settings_and_hourly_scheduler(
                 )
                 assert len(sent_emails) == 1
 
-                # At +120 min (2h): previous ping expired (reconciled) & 60 min since last ping -> second ping sent
+                # At +121 min (2h): previous ping expired (reconciled) & 60 min since last ping -> second ping sent
                 assert (
                     await work_service_module.process_due_work_record_reminders(
-                        oms_db, now=t0 + timedelta(minutes=120)
+                        oms_db, now=t0 + timedelta(minutes=121)
                     )
                     == 1
                 )
@@ -628,5 +628,18 @@ async def test_global_reminder_settings_and_hourly_scheduler(
                 assert len(rec.activity_checks) == 2
                 assert rec.activity_checks[0]["status"] == "expired"
                 assert rec.activity_checks[1]["status"] == "pending"
+
+                # Next day (past work_date) with missed verification: auto-closes session with end_reason
+                next_day = t0 + timedelta(days=1, minutes=1)
+                assert (
+                    await work_service_module.process_due_work_record_reminders(
+                        oms_db, now=next_day
+                    )
+                    == 0
+                )
+                await oms_db.refresh(rec)
+                assert rec.status == work_service_module.WorkRecordStatus.COMPLETED
+                assert rec.end_reason == "verification_missed"
+                assert rec.clock_out_at is not None
     finally:
         await env["cleanup"]()

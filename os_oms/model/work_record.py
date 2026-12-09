@@ -75,6 +75,7 @@ class WorkRecord(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     duration_hours = Column(Integer, nullable=True)
     duration_minutes = Column(Integer, nullable=True)
     total_minutes = Column(Integer, nullable=True)
+    end_reason = Column(String(64), nullable=True)
 
     # Active-working link verification state & full ping history (all in this single table)
     verification_status = Column(
