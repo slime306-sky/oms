@@ -1,10 +1,21 @@
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
+from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field
 
 from os_oms.model.employee import Gender
+
+
+def _to_naive_utc(value: datetime) -> datetime:
+    """Convert timezone-aware datetimes to naive UTC for TIMESTAMP WITHOUT TIME ZONE."""
+    if value.tzinfo is not None:
+        return value.astimezone(UTC).replace(tzinfo=None)
+    return value
+
+
+NaiveDatetime = Annotated[datetime, AfterValidator(_to_naive_utc)]
 
 
 class FamilyMemberCreate(BaseModel):
@@ -46,7 +57,7 @@ class EmployeeCreateRequest(BaseModel):
     role_id: UUID
 
     # Employee fields
-    interview_date: datetime
+    interview_date: NaiveDatetime
     first_name: str = Field(min_length=1, max_length=255)
     middle_name: str = Field(min_length=1, max_length=255)
     last_name: str = Field(min_length=1, max_length=255)
@@ -103,7 +114,7 @@ class EmployeeCreateResponse(BaseModel):
 
 class EmployeeUpdateRequest(BaseModel):
     employee_id: str | None = None
-    interview_date: datetime | None = None
+    interview_date: NaiveDatetime | None = None
     first_name: str | None = Field(default=None, min_length=1, max_length=255)
     middle_name: str | None = Field(default=None, max_length=255)
     last_name: str | None = Field(default=None, min_length=1, max_length=255)
