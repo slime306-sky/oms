@@ -31,6 +31,11 @@ class WorkVerificationStatus(str, Enum):
     MISSED = "missed"
 
 
+class WorkMode(str, Enum):
+    ON_SITE = "on_site"
+    WFH = "wfh"
+
+
 class WorkRecord(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     """Single-table work recorder storing sessions, durations, activity checks, and proof metadata."""
 
@@ -57,6 +62,12 @@ class WorkRecord(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=False,
         default=WorkRecordStatus.ACTIVE,
         index=True,
+    )
+    work_mode = Column(
+        SQLEnum(WorkMode, name="work_mode"),
+        nullable=False,
+        default=WorkMode.ON_SITE,
+        server_default="ON_SITE",
     )
 
     # Optional context & DAR link

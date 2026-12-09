@@ -6,6 +6,7 @@ from os_oms.model.department import Department, employee_departments
 from os_oms.model.employee import Employee, Gender
 from os_oms.model.family_member import FamilyMember
 from os_oms.model.work_record import (
+    WorkMode,
     WorkRecord,
     WorkRecordSettings,
     WorkRecordStatus,
@@ -25,6 +26,7 @@ __all__ = [
     "FamilyMember",
     "Gender",
     "SalesLeadType",
+    "WorkMode",
     "WorkRecord",
     "WorkRecordSettings",
     "WorkRecordStatus",

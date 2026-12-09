@@ -3,7 +3,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from os_oms.model.work_record import WorkRecordStatus, WorkVerificationStatus
+from os_oms.model.work_record import WorkMode, WorkRecordStatus, WorkVerificationStatus
 
 
 class WorkClockInRequest(BaseModel):
@@ -11,6 +11,7 @@ class WorkClockInRequest(BaseModel):
     title: str | None = Field(default=None, max_length=255)
     notes: str | None = None
     dar_entry_id: UUID | None = None
+    work_mode: WorkMode = WorkMode.ON_SITE
     clock_in_at: datetime | None = None
 
 
@@ -25,6 +26,7 @@ class WorkRecordUpdateRequest(BaseModel):
     title: str | None = Field(default=None, max_length=255)
     notes: str | None = None
     dar_entry_id: UUID | None = None
+    work_mode: WorkMode | None = None
 
 
 class WorkVerificationLinkRequest(BaseModel):
@@ -96,6 +98,7 @@ class WorkRecordResponse(BaseModel):
     work_date: date
     session_no: int
     status: WorkRecordStatus
+    work_mode: WorkMode
     title: str | None = None
     notes: str | None = None
     dar_entry_id: UUID | None = None

@@ -576,14 +576,15 @@ async def test_global_reminder_settings_and_hourly_scheduler(
             assert put_resp.json()["reminder_interval_minutes"] == 60
             assert put_resp.json()["verification_ttl_minutes"] == 15
 
-            # Employee clocks in at t0 (60 min ago)
+            # Employee clocks in at t0 (60 min ago) with work_mode=wfh
             env["active_user"]["id"] = env["employee_id"]
             t0 = datetime.now(UTC).replace(second=0, microsecond=0) - timedelta(minutes=60)
             clock_in = await client.post(
                 "/oms/work-records/clock-in",
-                json={"clock_in_at": t0.isoformat()},
+                json={"clock_in_at": t0.isoformat(), "work_mode": "wfh"},
             )
             assert clock_in.status_code == 201
+            assert clock_in.json()["work_mode"] == "wfh"
             record_id = clock_in.json()["id"]
 
             async with env["oms_session_factory"]() as oms_db:
