@@ -124,3 +124,17 @@ class WorkRecordResponse(BaseModel):
     updated_by: UUID | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class WorkRecordSettingsResponse(BaseModel):
+    enabled: bool
+    reminder_interval_minutes: int
+    verification_ttl_minutes: int
+    updated_by: UUID | None = None
+    updated_at: datetime | None = None
+
+
+class WorkRecordSettingsUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    reminder_interval_minutes: int | None = Field(default=None, ge=0, le=1440)
+    verification_ttl_minutes: int | None = Field(default=None, ge=1, le=240)

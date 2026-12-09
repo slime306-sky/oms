@@ -2,6 +2,7 @@ from enum import Enum
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     Column,
     Date,
     DateTime,
@@ -96,3 +97,15 @@ class WorkRecord(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     employee = relationship("Employee")
     dar_entry = relationship("DarEntry")
+
+
+class WorkRecordSettings(Base, TimestampMixin):
+    """Global work recorder reminder settings (singleton row id=1)."""
+
+    __tablename__ = "work_record_settings"
+
+    id = Column(Integer, primary_key=True, default=1)
+    enabled = Column(Boolean, nullable=False, default=True)
+    reminder_interval_minutes = Column(Integer, nullable=False, default=60)
+    verification_ttl_minutes = Column(Integer, nullable=False, default=15)
+    updated_by = Column(Uuid, nullable=True)

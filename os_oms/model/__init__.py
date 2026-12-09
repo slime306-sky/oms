@@ -5,7 +5,12 @@ from os_oms.model.dar import DarEntry, DarSalesEntry, DarTaskEntry, DarType, Sal
 from os_oms.model.department import Department, employee_departments
 from os_oms.model.employee import Employee, Gender
 from os_oms.model.family_member import FamilyMember
-from os_oms.model.work_record import WorkRecord, WorkRecordStatus, WorkVerificationStatus
+from os_oms.model.work_record import (
+    WorkRecord,
+    WorkRecordSettings,
+    WorkRecordStatus,
+    WorkVerificationStatus,
+)
 
 __all__ = [
     "Base",
@@ -21,6 +26,7 @@ __all__ = [
     "Gender",
     "SalesLeadType",
     "WorkRecord",
+    "WorkRecordSettings",
     "WorkRecordStatus",
     "WorkVerificationStatus",
     "employee_departments",

@@ -22,13 +22,20 @@ from os_auth.models.users import User as AuthUser
 from os_oms.core.config import settings
 from os_oms.model.dar import DarEntry
 from os_oms.model.employee import Employee
-from os_oms.model.work_record import WorkRecord, WorkRecordStatus, WorkVerificationStatus
+from os_oms.model.work_record import (
+    WorkRecord,
+    WorkRecordSettings,
+    WorkRecordStatus,
+    WorkVerificationStatus,
+)
 from os_oms.schema.work_records import (
     ActivityCheckResponse,
     ProofAttachmentResponse,
     WorkClockInRequest,
     WorkClockOutRequest,
     WorkRecordResponse,
+    WorkRecordSettingsResponse,
+    WorkRecordSettingsUpdateRequest,
     WorkRecordUpdateRequest,
     WorkVerificationConfirmResponse,
     WorkVerificationLinkRequest,
@@ -768,3 +775,105 @@ async def delete_work_record(db: AsyncSession, record: WorkRecord) -> None:
 
     await db.delete(record)
     await db.commit()
+
+
+def _serialize_settings(row: WorkRecordSettings) -> WorkRecordSettingsResponse:
+    return WorkRecordSettingsResponse(
+        enabled=bool(row.enabled),
+        reminder_interval_minutes=row.reminder_interval_minutes,
+        verification_ttl_minutes=row.verification_ttl_minutes,
+        updated_by=row.updated_by,
+        updated_at=_as_utc(row.updated_at) if row.updated_at is not None else None,
+    )
+
+
+async def get_work_record_settings(db: AsyncSession) -> WorkRecordSettingsResponse:
+    row = await db.get(WorkRecordSettings, 1)
+    if row is None:
+        default_interval = settings.work_verification_default_interval_minutes
+        return WorkRecordSettingsResponse(
+            enabled=default_interval > 0,
+            reminder_interval_minutes=default_interval,
+            verification_ttl_minutes=settings.work_verification_default_ttl_minutes,
+            updated_by=None,
+            updated_at=None,
+        )
+    return _serialize_settings(row)
+
+
+async def update_work_record_settings(
+    db: AsyncSession,
+    payload: WorkRecordSettingsUpdateRequest,
+    *,
+    updated_by: UUID,
+) -> WorkRecordSettingsResponse:
+    row = await db.get(WorkRecordSettings, 1)
+    if row is None:
+        default_interval = settings.work_verification_default_interval_minutes
+        row = WorkRecordSettings(
+            id=1,
+            enabled=default_interval > 0,
+            reminder_interval_minutes=default_interval,
+            verification_ttl_minutes=settings.work_verification_default_ttl_minutes,
+        )
+        db.add(row)
+
+    for field, value in payload.model_dump(exclude_unset=True).items():
+        setattr(row, field, value)
+    row.updated_by = updated_by
+
+    await db.commit()
+    await db.refresh(row)
+    return _serialize_settings(row)
+
+
+async def process_due_work_record_reminders(
+    db: AsyncSession,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Reconcile active sessions and send verification links when the global interval has elapsed."""
+    cfg = await get_work_record_settings(db)
+    if not cfg.enabled or cfg.reminder_interval_minutes <= 0:
+        return 0
+
+    current_time = now or datetime.now(UTC)
+    interval = timedelta(minutes=cfg.reminder_interval_minutes)
+    active_records = list(
+        (
+            await db.scalars(
+                select(WorkRecord).where(WorkRecord.status == WorkRecordStatus.ACTIVE)
+            )
+        ).all()
+    )
+
+    sent_count = 0
+    for record in active_records:
+        dirty = reconcile_activity_checks(record, now=current_time)
+        checks = list(record.activity_checks or [])
+        if any(item.get("status") == "pending" for item in checks):
+            if dirty:
+                await db.commit()
+            continue
+
+        anchor = (
+            _parse_iso_utc(checks[-1]["sent_at"])
+            if checks
+            else _as_utc(record.clock_in_at)
+        )
+        if current_time - anchor >= interval:
+            await create_verification_link(
+                db,
+                record,
+                WorkVerificationLinkRequest(
+                    expires_in_minutes=cfg.verification_ttl_minutes,
+                    send_email=True,
+                    note=f"Automated {cfg.reminder_interval_minutes}-minute work activity check",
+                ),
+                sent_by_user_id=record.employee_id,
+            )
+            sent_count += 1
+        elif dirty:
+            await db.commit()
+
+    return sent_count

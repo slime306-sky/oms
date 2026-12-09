@@ -93,6 +93,7 @@ async def _setup_work_recorder_env(tmp_path: Path):
             "oms.work_record.update",
             "oms.work_record.delete",
             "oms.work_record.verify.send",
+            "oms.work_record.settings.update",
         ]
         emp_perms = {
             "oms.work_record.create",
@@ -519,5 +520,113 @@ async def test_patch_get_verify_and_permissions_declared(tmp_path: Path) -> None
             assert get_verify.status_code == 200
             assert get_verify.json()["verified"] is True
             assert get_verify.json()["verification_status"] == "verified"
+    finally:
+        await env["cleanup"]()
+
+
+async def test_global_reminder_settings_and_hourly_scheduler(
+    tmp_path: Path, monkeypatch
+) -> None:
+    env = await _setup_work_recorder_env(tmp_path)
+    sent_emails: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        work_service_module,
+        "_lookup_auth_email",
+        lambda _emp_id: "employee@example.com",
+    )
+    monkeypatch.setattr(
+        work_service_module,
+        "_send_work_verification_email",
+        lambda recipient_email, employee_name, verification_url, expires_in_minutes, note=None: sent_emails.append(
+            {
+                "recipient_email": recipient_email,
+                "employee_name": employee_name,
+                "verification_url": verification_url,
+                "expires_in_minutes": expires_in_minutes,
+                "note": note,
+            }
+        ),
+    )
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Employee can read settings but cannot update without oms.work_record.settings.update
+            get_resp = await client.get("/oms/work-records/settings")
+            assert get_resp.status_code == 200
+            assert get_resp.json()["reminder_interval_minutes"] == 60
+
+            forbidden_put = await client.put(
+                "/oms/work-records/settings",
+                json={"enabled": True, "reminder_interval_minutes": 30},
+            )
+            assert forbidden_put.status_code == 403
+
+            # Manager updates global settings to 60 min interval, 15 min TTL
+            env["active_user"]["id"] = env["manager_id"]
+            put_resp = await client.put(
+                "/oms/work-records/settings",
+                json={
+                    "enabled": True,
+                    "reminder_interval_minutes": 60,
+                    "verification_ttl_minutes": 15,
+                },
+            )
+            assert put_resp.status_code == 200
+            assert put_resp.json()["reminder_interval_minutes"] == 60
+            assert put_resp.json()["verification_ttl_minutes"] == 15
+
+            # Employee clocks in at t0
+            env["active_user"]["id"] = env["employee_id"]
+            t0 = datetime(2026, 12, 9, 9, 0, tzinfo=UTC)
+            clock_in = await client.post(
+                "/oms/work-records/clock-in",
+                json={"clock_in_at": t0.isoformat()},
+            )
+            assert clock_in.status_code == 201
+            record_id = clock_in.json()["id"]
+
+            async with env["oms_session_factory"]() as oms_db:
+                # At +59 min: not due yet
+                assert (
+                    await work_service_module.process_due_work_record_reminders(
+                        oms_db, now=t0 + timedelta(minutes=59)
+                    )
+                    == 0
+                )
+                assert len(sent_emails) == 0
+
+                # At +60 min: first hourly verification sent
+                assert (
+                    await work_service_module.process_due_work_record_reminders(
+                        oms_db, now=t0 + timedelta(minutes=60)
+                    )
+                    == 1
+                )
+                assert len(sent_emails) == 1
+
+                # At +65 min: previous ping is still pending -> skipped
+                assert (
+                    await work_service_module.process_due_work_record_reminders(
+                        oms_db, now=t0 + timedelta(minutes=65)
+                    )
+                    == 0
+                )
+                assert len(sent_emails) == 1
+
+                # At +120 min (2h): previous ping expired (reconciled) & 60 min since last ping -> second ping sent
+                assert (
+                    await work_service_module.process_due_work_record_reminders(
+                        oms_db, now=t0 + timedelta(minutes=120)
+                    )
+                    == 1
+                )
+                assert len(sent_emails) == 2
+
+                rec = await oms_db.get(WorkRecord, work_service_module.UUID(record_id))
+                assert rec is not None
+                assert len(rec.activity_checks) == 2
+                assert rec.activity_checks[0]["status"] == "expired"
+                assert rec.activity_checks[1]["status"] == "pending"
     finally:
         await env["cleanup"]()

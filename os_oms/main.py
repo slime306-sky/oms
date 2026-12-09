@@ -1,20 +1,58 @@
+import asyncio
+import logging
 import os
 import uuid
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
+from os_oms.core.config import settings
+from os_oms.core.database import SessionFactory
 from os_oms.routes import (
     dar_router,
     departments_router,
     employees_router,
     work_records_router,
 )
+from os_oms.services.work_records import process_due_work_record_reminders
+
+logger = logging.getLogger(__name__)
+
+
+async def _work_reminder_loop(stop_event: asyncio.Event) -> None:
+    while not stop_event.is_set():
+        try:
+            async with SessionFactory() as session:
+                await process_due_work_record_reminders(session)
+        except Exception:
+            logger.exception("Error while processing automated work verification reminders")
+        try:
+            await asyncio.wait_for(
+                stop_event.wait(),
+                timeout=settings.work_verification_scheduler_poll_seconds,
+            )
+        except TimeoutError:
+            continue
+
+
+@asynccontextmanager
+async def _lifespan(_application: FastAPI):
+    stop_event = asyncio.Event()
+    task: asyncio.Task[None] | None = None
+    if settings.app_env != "test":
+        task = asyncio.create_task(_work_reminder_loop(stop_event))
+    try:
+        yield
+    finally:
+        stop_event.set()
+        if task is not None:
+            await task
 
 
 def create_app() -> FastAPI:
     """Create the OMS FastAPI application."""
-    application = FastAPI(title="OMS Module")
+    application = FastAPI(title="OMS Module", lifespan=_lifespan)
 
     allowed_origins = [
         origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "").split(",") if origin.strip()

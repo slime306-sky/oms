@@ -27,6 +27,8 @@ from os_oms.schema.work_records import (
     WorkClockInRequest,
     WorkClockOutRequest,
     WorkRecordResponse,
+    WorkRecordSettingsResponse,
+    WorkRecordSettingsUpdateRequest,
     WorkRecordUpdateRequest,
     WorkVerificationConfirmRequest,
     WorkVerificationConfirmResponse,
@@ -39,10 +41,12 @@ from os_oms.services.work_records import (
     create_verification_link,
     delete_work_proof,
     delete_work_record,
+    get_work_record_settings,
     reconcile_activity_checks,
     resolve_work_proof_file,
     serialize_work_record,
     update_work_record,
+    update_work_record_settings,
     upload_work_proofs,
     verify_work_record_token,
 )
@@ -226,6 +230,37 @@ async def list_work_records(
         await db.commit()
 
     return [serialize_work_record(record) for record in records]
+
+
+@router.get("/settings", response_model=WorkRecordSettingsResponse)
+async def read_work_record_settings(
+    user=Depends(
+        require_permission(
+            [
+                "oms.work_record.list",
+                "oms.work_record.list.all",
+                "oms.work_record.settings.update",
+            ],
+            condition="ANY",
+            current_user=get_current_user,
+        )
+    ),
+    db: AsyncSession = Depends(get_db),
+) -> WorkRecordSettingsResponse:
+    """Return global work recorder reminder settings."""
+    return await get_work_record_settings(db)
+
+
+@router.put("/settings", response_model=WorkRecordSettingsResponse)
+async def save_work_record_settings(
+    payload: WorkRecordSettingsUpdateRequest,
+    user=Depends(
+        require_permission("oms.work_record.settings.update", current_user=get_current_user)
+    ),
+    db: AsyncSession = Depends(get_db),
+) -> WorkRecordSettingsResponse:
+    """Update global work recorder reminder settings (requires oms.work_record.settings.update)."""
+    return await update_work_record_settings(db, payload, updated_by=user.id)
 
 
 @router.get("/{record_id}", response_model=WorkRecordResponse)

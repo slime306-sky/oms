@@ -30,6 +30,18 @@ class Settings(BaseSettings):
         le=240,
         validation_alias="OMS_WORK_VERIFICATION_DEFAULT_TTL_MINUTES",
     )
+    work_verification_default_interval_minutes: int = Field(
+        default=60,
+        ge=0,
+        le=1440,
+        validation_alias="OMS_WORK_VERIFICATION_DEFAULT_INTERVAL_MINUTES",
+    )
+    work_verification_scheduler_poll_seconds: int = Field(
+        default=60,
+        ge=5,
+        le=3600,
+        validation_alias="OMS_WORK_VERIFICATION_SCHEDULER_POLL_SECONDS",
+    )
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),
