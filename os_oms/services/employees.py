@@ -1,3 +1,4 @@
+import logging
 import os
 import secrets
 import string
@@ -10,6 +11,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
+
+logger = logging.getLogger(__name__)
 
 from os_acm.core.database import SessionFactory as ACMSessionFactory
 from os_acm.services.roles import assign_role
@@ -27,7 +30,7 @@ def _generate_random_password(length: int = 12) -> str:
     upper = string.ascii_uppercase
     lower = string.ascii_lowercase
     digits = string.digits
-    symbols = "!@#$%^&*"
+    symbols = "&@"
     all_chars = upper + lower + digits + symbols
     chars = [
         secrets.choice(upper),
@@ -141,6 +144,7 @@ async def create_employee_with_auth(
     except AuthError as error:
         raise HTTPException(status_code=error.status_code, detail=error.message) from error
     except EmailDeliveryError as error:
+        logger.exception("Failed to send employee verification OTP email")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Verification email could not be delivered.",
@@ -162,6 +166,7 @@ async def create_employee_with_auth(
                 generated_employee_id,
             )
         except EmailDeliveryError as error:
+            logger.exception("Failed to send employee credentials email")
             await run_in_threadpool(_delete_auth_user, identity.user_id)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
