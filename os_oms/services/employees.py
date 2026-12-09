@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 from os_acm.core.database import SessionFactory as ACMSessionFactory
 from os_acm.services.roles import assign_role
 from os_auth.core.database import SessionLocal as AuthSessionLocal
+from os_auth.models.users import User as AuthUser
 from os_auth.services.auth_services import AuthError, AuthService, Identity
 from os_auth.services.otp_services import EmailDeliveryError, issue_email_otp
 from os_oms.model.department import Department
@@ -86,6 +87,29 @@ def _delete_auth_user(user_id: UUID) -> None:
     service = AuthService()
     with AuthSessionLocal() as auth_db:
         service.delete_user(auth_db, user_id)
+
+
+def _set_auth_user_active(user_id: UUID, is_active: bool) -> None:
+    """Sync an employee's active state with Auth (deactivating revokes sessions)."""
+    service = AuthService()
+    with AuthSessionLocal() as auth_db:
+        if not is_active:
+            try:
+                service.deactivate_user(auth_db, user_id)
+            except AuthError as error:
+                if "not found" not in str(error).lower():
+                    raise
+            return
+
+        user = auth_db.query(AuthUser).filter(AuthUser.user_id == user_id).first()
+        if user is not None and not user.is_active:
+            user.is_active = True
+            auth_db.commit()
+
+
+async def sync_employee_active_with_auth(user_id: UUID, is_active: bool) -> None:
+    """Asynchronously sync employee active state to Auth."""
+    await run_in_threadpool(_set_auth_user_active, user_id, is_active)
 
 
 def generate_employee_id(

@@ -1,3 +1,4 @@
+from datetime import date
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -21,7 +22,10 @@ from os_oms.schema.employees import (
     FamilyMemberResponse,
     FamilyMemberUpdate,
 )
-from os_oms.services.employees import create_employee_with_auth
+from os_oms.services.employees import (
+    create_employee_with_auth,
+    sync_employee_active_with_auth,
+)
 
 router = APIRouter(prefix="/oms/employees", tags=["oms-employees"])
 
@@ -166,10 +170,14 @@ async def update_employee(
             )
         employee.departments = departments
 
+    prev_is_active = employee.is_active
     for field, value in updates.items():
         setattr(employee, field, value)
 
     try:
+        await db.flush()
+        if "is_active" in updates and employee.is_active != prev_is_active:
+            await sync_employee_active_with_auth(user_id, employee.is_active)
         await db.commit()
     except IntegrityError as error:
         await db.rollback()
@@ -177,6 +185,9 @@ async def update_employee(
             status_code=status.HTTP_409_CONFLICT,
             detail="Employee with this identifier already exists.",
         ) from error
+    except Exception:
+        await db.rollback()
+        raise
 
     refreshed = await db.execute(
         select(Employee)
@@ -192,12 +203,22 @@ async def delete_employee(
     _user=Depends(require_permission("oms.employee.delete", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    """Delete an OMS employee record."""
+    """Soft-delete an OMS employee and deactivate their Auth account."""
     employee = await db.get(Employee, user_id)
     if employee is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
-    await db.delete(employee)
-    await db.commit()
+
+    employee.is_active = False
+    if employee.date_of_leaving is None:
+        employee.date_of_leaving = date.today()
+
+    try:
+        await db.flush()
+        await sync_employee_active_with_auth(user_id, False)
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

@@ -469,3 +469,132 @@ async def test_list_employees_and_categories_permission_scoping() -> None:
         await oms_engine.dispose()
         await acm_engine.dispose()
 
+
+async def test_soft_delete_and_patch_sync_with_auth(monkeypatch) -> None:
+    import pytest
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from os_acm.core.database import Base as ACMBase, get_db as get_acm_db
+    from os_acm.services.access import get_current_user
+    from os_auth.core.database import Base as AuthBase
+    from os_auth.models.users import User as AuthUser
+    from os_auth.services.auth_services import AccountDisabled, AuthService
+    from os_oms.core.database import get_db as get_oms_db
+    from os_oms.main import app
+    from os_oms.services import employees as emp_services
+
+    oms_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with oms_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    oms_session_factory = async_sessionmaker(oms_engine, expire_on_commit=False)
+
+    acm_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with acm_engine.begin() as conn:
+        await conn.run_sync(ACMBase.metadata.create_all)
+    acm_session_factory = async_sessionmaker(acm_engine, expire_on_commit=False)
+
+    auth_engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    AuthBase.metadata.create_all(bind=auth_engine)
+    auth_session_factory = sessionmaker(bind=auth_engine, autocommit=False, autoflush=False)
+    monkeypatch.setattr(emp_services, "AuthSessionLocal", auth_session_factory)
+
+    admin_id = uuid4()
+
+    with auth_session_factory() as auth_db:
+        identity = AuthService().register_user(
+            auth_db,
+            "sync.emp@example.com",
+            "syncemp",
+            "StrongPass1@34",
+        )
+        user = auth_db.query(AuthUser).filter(AuthUser.user_id == identity.user_id).one()
+        user.is_verified = True
+        auth_db.commit()
+        emp_id = identity.user_id
+
+    async with acm_session_factory() as acm_db:
+        svc = Service(identifier="oms", name="OMS", permission_config_path="acm_permissions.py")
+        acm_db.add(svc)
+        await acm_db.flush()
+        role = Role(name="oms_admin", description="OMS admin")
+        acm_db.add(role)
+        await acm_db.flush()
+        for code in ("oms.employee.read", "oms.employee.update", "oms.employee.delete"):
+            perm = Permission(service_id=svc.id, name=code, description=code)
+            acm_db.add(perm)
+            await acm_db.flush()
+            acm_db.add(RolePermission(role_id=role.id, permission_id=perm.id))
+        acm_db.add(UserRole(user_id=admin_id, role_id=role.id))
+        await acm_db.commit()
+
+    async with oms_session_factory() as oms_db:
+        oms_db.add(
+            Employee(
+                user_id=emp_id,
+                employee_id="LAENG1226SYNC",
+                first_name="Sync",
+                middle_name="M",
+                last_name="Emp",
+                gender=Gender.OTHER,
+                is_active=True,
+                is_tms_user=False,
+            )
+        )
+        await oms_db.commit()
+
+    class _FakeUser:
+        id = admin_id
+        user_id = admin_id
+
+    async def override_oms_db():
+        async with oms_session_factory() as session:
+            yield session
+
+    async def override_acm_db():
+        async with acm_session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_oms_db] = override_oms_db
+    app.dependency_overrides[get_acm_db] = override_acm_db
+    app.dependency_overrides[get_current_user] = lambda: _FakeUser()
+
+    try:
+        client = TestClient(app)
+
+        del_resp = client.delete(f"/oms/employees/{emp_id}")
+        assert del_resp.status_code == 204, del_resp.text
+
+        detail = client.get(f"/oms/employees/{emp_id}").json()
+        assert detail["is_active"] is False
+        assert detail["date_of_leaving"] is not None
+
+        with auth_session_factory() as auth_db:
+            with pytest.raises(AccountDisabled):
+                AuthService().authenticate_user(auth_db, "sync.emp@example.com", "StrongPass1@34")
+
+        patch_on = client.patch(f"/oms/employees/{emp_id}", json={"is_active": True})
+        assert patch_on.status_code == 200, patch_on.text
+        assert patch_on.json()["is_active"] is True
+
+        with auth_session_factory() as auth_db:
+            tokens = AuthService().authenticate_user(auth_db, "sync.emp@example.com", "StrongPass1@34")
+            assert tokens.access_token
+
+        patch_off = client.patch(f"/oms/employees/{emp_id}", json={"is_active": False})
+        assert patch_off.status_code == 200, patch_off.text
+
+        with auth_session_factory() as auth_db:
+            with pytest.raises(AccountDisabled):
+                AuthService().authenticate_user(auth_db, "sync.emp@example.com", "StrongPass1@34")
+    finally:
+        app.dependency_overrides.clear()
+        await oms_engine.dispose()
+        await acm_engine.dispose()
+        auth_engine.dispose()
+
