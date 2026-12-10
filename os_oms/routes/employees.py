@@ -7,8 +7,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from os_acm.core.database import get_db as get_acm_db
 from os_acm.integration import require_permission
-from os_acm.services.access import get_current_user
+from os_acm.services.access import check_permission, get_current_user
 from os_oms.core.database import get_db
 from os_oms.model.department import Department
 from os_oms.model.employee import Employee
@@ -28,6 +29,17 @@ from os_oms.services.employees import (
 )
 
 router = APIRouter(prefix="/oms/employees", tags=["oms-employees"])
+
+
+async def _ensure_employee_access(
+    acm_db: AsyncSession,
+    current_user_id: UUID,
+    target_user_id: UUID,
+) -> None:
+    if target_user_id == current_user_id:
+        return
+    if not await check_permission(acm_db, current_user_id, "oms.employee.list"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
 
 
 def _to_employee_detail(employee: Employee) -> EmployeeDetailResponse:
@@ -124,10 +136,12 @@ async def get_my_employee_profile(
 @router.get("/{user_id}", response_model=EmployeeDetailResponse)
 async def read_employee(
     user_id: UUID,
-    _user=Depends(require_permission("oms.employee.read", current_user=get_current_user)),
+    user=Depends(require_permission("oms.employee.read", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> EmployeeDetailResponse:
     """Read an OMS employee by Auth user_id."""
+    await _ensure_employee_access(acm_db, user.id, user_id)
     result = await db.execute(
         select(Employee)
         .options(selectinload(Employee.departments), selectinload(Employee.family_members))
@@ -143,10 +157,12 @@ async def read_employee(
 async def update_employee(
     user_id: UUID,
     payload: EmployeeUpdateRequest,
-    _user=Depends(require_permission("oms.employee.update", current_user=get_current_user)),
+    user=Depends(require_permission("oms.employee.update", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> EmployeeDetailResponse:
     """Update an OMS employee."""
+    await _ensure_employee_access(acm_db, user.id, user_id)
     result = await db.execute(
         select(Employee)
         .options(selectinload(Employee.departments), selectinload(Employee.family_members))
@@ -200,10 +216,12 @@ async def update_employee(
 @router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_employee(
     user_id: UUID,
-    _user=Depends(require_permission("oms.employee.delete", current_user=get_current_user)),
+    user=Depends(require_permission("oms.employee.delete", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Response:
     """Soft-delete an OMS employee and deactivate their Auth account."""
+    await _ensure_employee_access(acm_db, user.id, user_id)
     employee = await db.get(Employee, user_id)
     if employee is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
@@ -230,10 +248,12 @@ async def delete_employee(
 async def create_family_member(
     user_id: UUID,
     payload: FamilyMemberCreate,
-    _user=Depends(require_permission("oms.family_member.create", current_user=get_current_user)),
+    user=Depends(require_permission("oms.family_member.create", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> FamilyMember:
     """Add a family member to an OMS employee."""
+    await _ensure_employee_access(acm_db, user.id, user_id)
     employee = await db.get(Employee, user_id)
     if employee is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
@@ -255,10 +275,12 @@ async def create_family_member(
 @router.get("/{user_id}/family-members", response_model=list[FamilyMemberResponse])
 async def list_family_members(
     user_id: UUID,
-    _user=Depends(require_permission("oms.family_member.list", current_user=get_current_user)),
+    user=Depends(require_permission("oms.family_member.list", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> list[FamilyMember]:
     """List family members for an OMS employee."""
+    await _ensure_employee_access(acm_db, user.id, user_id)
     employee = await db.get(Employee, user_id)
     if employee is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
@@ -277,10 +299,12 @@ async def update_family_member(
     user_id: UUID,
     member_id: int,
     payload: FamilyMemberUpdate,
-    _user=Depends(require_permission("oms.family_member.update", current_user=get_current_user)),
+    user=Depends(require_permission("oms.family_member.update", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> FamilyMember:
     """Update a family member belonging to an OMS employee."""
+    await _ensure_employee_access(acm_db, user.id, user_id)
     result = await db.execute(
         select(FamilyMember).where(
             FamilyMember.id == member_id,
@@ -308,10 +332,12 @@ async def update_family_member(
 async def delete_family_member(
     user_id: UUID,
     member_id: int,
-    _user=Depends(require_permission("oms.family_member.delete", current_user=get_current_user)),
+    user=Depends(require_permission("oms.family_member.delete", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Response:
     """Delete a family member belonging to an OMS employee."""
+    await _ensure_employee_access(acm_db, user.id, user_id)
     result = await db.execute(
         select(FamilyMember).where(
             FamilyMember.id == member_id,

@@ -525,7 +525,7 @@ async def test_soft_delete_and_patch_sync_with_auth(monkeypatch) -> None:
         role = Role(name="oms_admin", description="OMS admin")
         acm_db.add(role)
         await acm_db.flush()
-        for code in ("oms.employee.read", "oms.employee.update", "oms.employee.delete"):
+        for code in ("oms.employee.list", "oms.employee.read", "oms.employee.update", "oms.employee.delete"):
             perm = Permission(service_id=svc.id, name=code, description=code)
             acm_db.add(perm)
             await acm_db.flush()

@@ -8,7 +8,7 @@ from sqlalchemy.orm import selectinload
 
 from os_oms.model.customer import Customer
 from os_oms.model.dar import DarEntry, DarSalesEntry, DarTaskEntry, DarType, SalesLeadType
-from os_oms.model.department import Department
+from os_oms.model.department import Department, employee_departments
 from os_oms.model.employee import Employee
 from os_oms.schema.dar import DarSalesCreate, DarTaskCreate, DarUpdate
 
@@ -24,11 +24,27 @@ async def _validate_reporty_and_department(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Reporty employee not found.",
         )
+    if not employee.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Inactive employee cannot submit DAR.",
+        )
     department = await db.get(Department, department_id)
     if department is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Department not found.",
+        )
+    membership = await db.scalar(
+        select(employee_departments.c.department_id).where(
+            employee_departments.c.employee_user_id == reporty_id,
+            employee_departments.c.department_id == department_id,
+        )
+    )
+    if membership is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Employee is not assigned to this department.",
         )
     return employee, department
 
@@ -185,6 +201,11 @@ async def update_dar_entry(
     data = payload.model_dump(exclude_unset=True)
     sales_update = data.pop("sales_detail", None)
     task_update = data.pop("task_detail", None)
+
+    if "reporty_id" in data or "department_id" in data:
+        target_reporty_id = data.get("reporty_id", entry.reporty_id)
+        target_department_id = data.get("department_id", entry.department_id)
+        await _validate_reporty_and_department(db, target_reporty_id, target_department_id)
 
     for field, value in data.items():
         setattr(entry, field, value)

@@ -31,6 +31,33 @@ from os_oms.services.dar import (
 router = APIRouter(prefix="/oms/dar", tags=["oms-dar"])
 
 
+async def _ensure_reporty_allowed(
+    acm_db: AsyncSession,
+    current_user_id: UUID,
+    target_reporty_id: UUID | None,
+) -> None:
+    if target_reporty_id is None or target_reporty_id == current_user_id:
+        return
+    if not await check_permission(acm_db, current_user_id, "oms.dar.list.all"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
+
+
+async def _load_authorized_dar(
+    db: AsyncSession,
+    acm_db: AsyncSession,
+    dar_id: UUID,
+    current_user_id: UUID,
+) -> DarEntry:
+    entry = await load_dar_entry(db, dar_id)
+    if entry is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="DAR entry not found.")
+    if entry.reporty_id != current_user_id and not await check_permission(
+        acm_db, current_user_id, "oms.dar.list.all"
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
+    return entry
+
+
 # ---------------------------------------------------------------------------
 # Customers (linked to Sales DAR)
 # ---------------------------------------------------------------------------
@@ -128,8 +155,10 @@ async def create_dar_sales(
     payload: DarSalesCreate,
     user=Depends(require_permission("oms.dar.create", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> DarEntry:
     """Create a Sales DAR entry (new customer or old customer follow-up)."""
+    await _ensure_reporty_allowed(acm_db, user.id, payload.reporty_id)
     return await create_sales_dar(db, payload, default_reporty_id=user.id)
 
 
@@ -142,8 +171,10 @@ async def create_dar_task(
     payload: DarTaskCreate,
     user=Depends(require_permission("oms.dar.create", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> DarEntry:
     """Create a Task DAR entry (skeleton for future ToDo integration)."""
+    await _ensure_reporty_allowed(acm_db, user.id, payload.reporty_id)
     return await create_task_dar(db, payload, default_reporty_id=user.id)
 
 
@@ -205,40 +236,36 @@ async def list_dar_entries(
 @router.get("/{dar_id}", response_model=DarEntryResponse)
 async def read_dar_entry(
     dar_id: UUID,
-    _user=Depends(require_permission("oms.dar.read", current_user=get_current_user)),
+    user=Depends(require_permission("oms.dar.read", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> DarEntry:
     """Read a single DAR entry by ID."""
-    entry = await load_dar_entry(db, dar_id)
-    if entry is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="DAR entry not found.")
-    return entry
+    return await _load_authorized_dar(db, acm_db, dar_id, user.id)
 
 
 @router.patch("/{dar_id}", response_model=DarEntryResponse)
 async def patch_dar_entry(
     dar_id: UUID,
     payload: DarUpdate,
-    _user=Depends(require_permission("oms.dar.update", current_user=get_current_user)),
+    user=Depends(require_permission("oms.dar.update", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> DarEntry:
     """Update a DAR entry."""
-    entry = await load_dar_entry(db, dar_id)
-    if entry is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="DAR entry not found.")
+    entry = await _load_authorized_dar(db, acm_db, dar_id, user.id)
     return await update_dar_entry(db, entry, payload)
 
 
 @router.delete("/{dar_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_dar_entry(
     dar_id: UUID,
-    _user=Depends(require_permission("oms.dar.delete", current_user=get_current_user)),
+    user=Depends(require_permission("oms.dar.delete", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Response:
     """Delete a DAR entry."""
-    entry = await load_dar_entry(db, dar_id)
-    if entry is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="DAR entry not found.")
+    entry = await _load_authorized_dar(db, acm_db, dar_id, user.id)
     await db.delete(entry)
     await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -258,3 +258,194 @@ async def test_dar_task_skeleton_and_lock() -> None:
         app.dependency_overrides.clear()
         await oms_engine.dispose()
         await acm_engine.dispose()
+
+
+async def test_cross_user_and_cross_department_authorization() -> None:
+    from os_oms.model.category import Category
+
+    oms_engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    acm_engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    async with oms_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with acm_engine.begin() as conn:
+        await conn.run_sync(ACMBase.metadata.create_all)
+
+    oms_session_factory = async_sessionmaker(oms_engine, expire_on_commit=False)
+    acm_session_factory = async_sessionmaker(acm_engine, expire_on_commit=False)
+
+    marketing_uid = uuid4()
+    software_uid = uuid4()
+
+    async with oms_session_factory() as oms_db:
+        marketing_dept = Department(name="Marketing")
+        software_dept = Department(name="Software")
+        oms_db.add_all([marketing_dept, software_dept])
+        await oms_db.flush()
+
+        sw_cat = Category(department_id=software_dept.id, name="Backend", description="API")
+        oms_db.add(sw_cat)
+        await oms_db.flush()
+
+        mkt_emp = Employee(
+            user_id=marketing_uid,
+            employee_id="LAMKT01",
+            first_name="Mkt",
+            last_name="User",
+            departments=[marketing_dept],
+        )
+        sw_emp = Employee(
+            user_id=software_uid,
+            employee_id="LASFT01",
+            first_name="Sw",
+            last_name="User",
+            departments=[software_dept],
+        )
+        oms_db.add_all([mkt_emp, sw_emp])
+        await oms_db.commit()
+        mkt_dept_id = marketing_dept.id
+        sw_dept_id = software_dept.id
+        sw_cat_id = sw_cat.id
+
+    async with acm_session_factory() as acm_db:
+        service = Service(identifier="oms", name="OMS", permission_config_path="acm_permissions.py")
+        acm_db.add(service)
+        await acm_db.flush()
+
+        role = Role(name="regular_employee", description="Regular Employee")
+        acm_db.add(role)
+        await acm_db.flush()
+
+        for perm_name in (
+            "oms.dar.create",
+            "oms.dar.list",
+            "oms.dar.read",
+            "oms.dar.update",
+            "oms.dar.delete",
+            "oms.department.read",
+            "oms.category.read",
+            "oms.employee.read",
+            "oms.employee.update",
+            "oms.family_member.list",
+        ):
+            perm = Permission(name=perm_name, service_id=service.id)
+            acm_db.add(perm)
+            await acm_db.flush()
+            acm_db.add(RolePermission(role_id=role.id, permission_id=perm.id))
+
+        acm_db.add(UserRole(user_id=marketing_uid, role_id=role.id))
+        acm_db.add(UserRole(user_id=software_uid, role_id=role.id))
+        await acm_db.commit()
+
+    current_uid = {"id": software_uid}
+
+    async def override_oms_db():
+        async with oms_session_factory() as session:
+            yield session
+
+    async def override_acm_db():
+        async with acm_session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_oms_db] = override_oms_db
+    app.dependency_overrides[get_acm_db] = override_acm_db
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=current_uid["id"])
+
+    try:
+        client = TestClient(app)
+
+        # Software employee creates a DAR in Software department
+        sw_dar = client.post(
+            "/oms/dar/tasks",
+            json={
+                "activity_date": "2026-12-10",
+                "department_id": sw_dept_id,
+                "title": "Fix API",
+                "description": "Done",
+                "location": "Office",
+                "activity_time": "10:00:00",
+                "task_id": "T-1",
+            },
+        )
+        assert sw_dar.status_code == 201, sw_dar.text
+        sw_dar_id = sw_dar.json()["id"]
+
+        # Switch to Marketing employee
+        current_uid["id"] = marketing_uid
+
+        # 1. Cannot submit DAR for Software department
+        cross_dept = client.post(
+            "/oms/dar/tasks",
+            json={
+                "activity_date": "2026-12-10",
+                "department_id": sw_dept_id,
+                "title": "Wrong dept",
+                "description": "Nope",
+                "location": "Office",
+                "activity_time": "11:00:00",
+                "task_id": "T-2",
+            },
+        )
+        assert cross_dept.status_code == 403
+
+        # 2. Cannot impersonate Software employee via reporty_id
+        impersonate = client.post(
+            "/oms/dar/tasks",
+            json={
+                "activity_date": "2026-12-10",
+                "reporty_id": str(software_uid),
+                "department_id": sw_dept_id,
+                "title": "Impersonate",
+                "description": "Nope",
+                "location": "Office",
+                "activity_time": "11:00:00",
+                "task_id": "T-3",
+            },
+        )
+        assert impersonate.status_code == 403
+
+        # 3. Can create own DAR in Marketing, but cannot PATCH it to Software department
+        own_dar = client.post(
+            "/oms/dar/tasks",
+            json={
+                "activity_date": "2026-12-10",
+                "department_id": mkt_dept_id,
+                "title": "Marketing task",
+                "description": "Valid",
+                "location": "Office",
+                "activity_time": "12:00:00",
+                "task_id": "T-4",
+            },
+        )
+        assert own_dar.status_code == 201, own_dar.text
+        own_dar_id = own_dar.json()["id"]
+        patched = client.patch(f"/oms/dar/{own_dar_id}", json={"department_id": sw_dept_id})
+        assert patched.status_code == 200
+        assert patched.json()["department_id"] == mkt_dept_id
+
+        # 4. Cannot read, update, or delete Software employee's DAR
+        assert client.get(f"/oms/dar/{sw_dar_id}").status_code == 403
+        assert client.patch(f"/oms/dar/{sw_dar_id}", json={"title": "Hacked"}).status_code == 403
+        assert client.delete(f"/oms/dar/{sw_dar_id}").status_code == 403
+
+        # 5. Cannot read Software department or category
+        assert client.get(f"/oms/departments/{mkt_dept_id}").status_code == 200
+        assert client.get(f"/oms/departments/{sw_dept_id}").status_code == 403
+        assert client.get(f"/oms/departments/{sw_dept_id}/categories/{sw_cat_id}").status_code == 403
+
+        # 6. Can read own employee profile, but cannot read/update Software employee or family members
+        assert client.get(f"/oms/employees/{marketing_uid}").status_code == 200
+        assert client.get(f"/oms/employees/{software_uid}").status_code == 403
+        assert client.patch(f"/oms/employees/{software_uid}", json={"location": "Hack"}).status_code == 403
+        assert client.get(f"/oms/employees/{software_uid}/family-members").status_code == 403
+    finally:
+        app.dependency_overrides.clear()
+        await oms_engine.dispose()
+        await acm_engine.dispose()

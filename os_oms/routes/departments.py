@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -20,6 +22,26 @@ from os_oms.schema.departments import (
 )
 
 router = APIRouter(prefix="/oms/departments", tags=["oms-departments"])
+
+
+async def _ensure_department_access(
+    db: AsyncSession,
+    acm_db: AsyncSession,
+    department_id: int,
+    user_id: UUID,
+    *,
+    all_permission: str,
+) -> None:
+    if await check_permission(acm_db, user_id, all_permission):
+        return
+    membership = await db.scalar(
+        select(employee_departments.c.department_id).where(
+            employee_departments.c.department_id == department_id,
+            employee_departments.c.employee_user_id == user_id,
+        )
+    )
+    if membership is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
 
 
 @router.post("", response_model=DepartmentResponse, status_code=status.HTTP_201_CREATED)
@@ -135,16 +157,11 @@ async def list_department_categories(
     if department is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Department not found.")
 
-    can_list_all = await check_permission(acm_db, user.id, "oms.category.list.all")
-    if not can_list_all:
-        membership = await db.scalar(
-            select(employee_departments.c.department_id).where(
-                employee_departments.c.department_id == department_id,
-                employee_departments.c.employee_user_id == user.id,
-            )
-        )
-        if membership is None:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
+    can_list_all = False
+    await _ensure_department_access(
+        db, acm_db, department_id, user.id, all_permission="oms.category.list.all"
+    )
+    _ = can_list_all
 
     result = await db.execute(select(Category).where(Category.department_id == department_id))
     return list(result.scalars().all())
@@ -153,8 +170,9 @@ async def list_department_categories(
 @router.get("/{department_id}", response_model=DepartmentResponse)
 async def read_department(
     department_id: int,
-    _user=Depends(require_permission("oms.department.read", current_user=get_current_user)),
+    user=Depends(require_permission("oms.department.read", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Department:
     """Read a department and its categories."""
     result = await db.execute(
@@ -165,6 +183,9 @@ async def read_department(
     department = result.scalar_one_or_none()
     if department is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Department not found.")
+    await _ensure_department_access(
+        db, acm_db, department_id, user.id, all_permission="oms.department.list.all"
+    )
     return department
 
 
@@ -227,8 +248,9 @@ async def delete_department(
 async def read_department_category(
     department_id: int,
     category_id: int,
-    _user=Depends(require_permission("oms.category.read", current_user=get_current_user)),
+    user=Depends(require_permission("oms.category.read", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Category:
     """Read a single category belonging to a department."""
     result = await db.execute(
@@ -240,6 +262,9 @@ async def read_department_category(
     category = result.scalar_one_or_none()
     if category is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found.")
+    await _ensure_department_access(
+        db, acm_db, department_id, user.id, all_permission="oms.category.list.all"
+    )
     return category
 
 
