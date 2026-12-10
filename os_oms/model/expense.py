@@ -86,7 +86,6 @@ class Expense(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
     reviewed_by = Column(
         Uuid,
-        ForeignKey("employees.user_id", ondelete="SET NULL"),
         nullable=True,
         index=True,
     )
@@ -95,7 +94,6 @@ class Expense(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     dar_entry = relationship("DarEntry")
     reporty = relationship("Employee", foreign_keys=[reporty_id])
-    reviewer = relationship("Employee", foreign_keys=[reviewed_by])
     department = relationship("Department")
     attachments = relationship(
         "ExpenseAttachment",
@@ -120,7 +118,6 @@ class ExpenseAttachment(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     storage_path = Column(String(500), nullable=False)
     uploaded_by = Column(
         Uuid,
-        ForeignKey("employees.user_id", ondelete="SET NULL"),
         nullable=True,
     )
 
