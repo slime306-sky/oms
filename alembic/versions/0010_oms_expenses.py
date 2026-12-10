@@ -3,6 +3,7 @@ from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.dialects import postgresql
 
 revision: str = "0010_oms_expenses"
 down_revision: Union[str, None] = "0009_oms_work_record_work_mode"
@@ -12,9 +13,19 @@ depends_on: Union[str, Sequence[str], None] = None
 
 def upgrade() -> None:
     bind = op.get_bind()
-    expense_status_enum = sa.Enum("PENDING", "APPROVED", "REJECTED", name="expense_status")
     if bind.dialect.name == "postgresql":
-        expense_status_enum.create(bind, checkfirst=True)
+        postgresql.ENUM("PENDING", "APPROVED", "REJECTED", name="expense_status").create(
+            bind, checkfirst=True
+        )
+        expense_status_enum = postgresql.ENUM(
+            "PENDING",
+            "APPROVED",
+            "REJECTED",
+            name="expense_status",
+            create_type=False,
+        )
+    else:
+        expense_status_enum = sa.Enum("PENDING", "APPROVED", "REJECTED", name="expense_status")
 
     op.create_table(
         "expenses",
