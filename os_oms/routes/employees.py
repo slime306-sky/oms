@@ -117,8 +117,8 @@ async def get_my_employee_profile(
     employee = await db.get(Employee, user.id)
     return {
         "user_id": str(user.id),
-        "username": user.username,
-        "email": user.email,
+        "username": getattr(user, "username", None),
+        "email": getattr(user, "email", None),
         "employee": (
             {
                 "employee_id": employee.employee_id,
