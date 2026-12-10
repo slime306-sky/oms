@@ -46,3 +46,11 @@ add_permission("oms.work_record.update", "Clock out, update, and manage proofs o
 add_permission("oms.work_record.delete", "Delete an OMS work record")
 add_permission("oms.work_record.verify.send", "Generate and send active-working verification links")
 add_permission("oms.work_record.settings.update", "Update OMS work record reminder settings")
+
+add_permission("oms.expense.create", "Create OMS expense requests")
+add_permission("oms.expense.list", "List own OMS expense requests")
+add_permission("oms.expense.list.all", "List all OMS expense requests")
+add_permission("oms.expense.read", "Read an OMS expense request and its attachments")
+add_permission("oms.expense.update", "Update an OMS expense request and manage its attachments")
+add_permission("oms.expense.delete", "Delete an OMS expense request")
+add_permission("oms.expense.approve", "Approve or reject OMS expense requests from lower-hierarchy roles")

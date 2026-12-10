@@ -4,6 +4,7 @@ from os_oms.model.customer import Customer
 from os_oms.model.dar import DarEntry, DarSalesEntry, DarTaskEntry, DarType, SalesLeadType
 from os_oms.model.department import Department, employee_departments
 from os_oms.model.employee import Employee, Gender
+from os_oms.model.expense import Expense, ExpenseAttachment, ExpenseStatus
 from os_oms.model.family_member import FamilyMember
 from os_oms.model.work_record import (
     WorkMode,
@@ -23,6 +24,9 @@ __all__ = [
     "DarType",
     "Department",
     "Employee",
+    "Expense",
+    "ExpenseAttachment",
+    "ExpenseStatus",
     "FamilyMember",
     "Gender",
     "SalesLeadType",

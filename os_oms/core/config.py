@@ -20,6 +20,15 @@ class Settings(BaseSettings):
         ge=1,
         validation_alias="OMS_WORK_PROOF_MAX_FILE_SIZE_BYTES",
     )
+    expense_attachment_storage_dir: str = Field(
+        default="./uploads/expense_attachments",
+        validation_alias="OMS_EXPENSE_ATTACHMENT_STORAGE_DIR",
+    )
+    expense_attachment_max_file_size_bytes: int = Field(
+        default=10 * 1024 * 1024,
+        ge=1,
+        validation_alias="OMS_EXPENSE_ATTACHMENT_MAX_FILE_SIZE_BYTES",
+    )
     work_verification_base_url: str = Field(
         default="/oms/work-records/verify",
         validation_alias="OMS_WORK_VERIFICATION_BASE_URL",
