@@ -6,6 +6,14 @@ from os_oms.model.department import Department, employee_departments
 from os_oms.model.employee import Employee, Gender
 from os_oms.model.expense import Expense, ExpenseAttachment, ExpenseStatus
 from os_oms.model.family_member import FamilyMember
+from os_oms.model.field_query import (
+    FieldQuery,
+    FieldQueryCategory,
+    FieldQueryHistory,
+    FieldQueryStatus,
+    LookupOption,
+    LookupOptionGroup,
+)
 from os_oms.model.work_record import (
     WorkMode,
     WorkRecord,
@@ -28,7 +36,13 @@ __all__ = [
     "ExpenseAttachment",
     "ExpenseStatus",
     "FamilyMember",
+    "FieldQuery",
+    "FieldQueryCategory",
+    "FieldQueryHistory",
+    "FieldQueryStatus",
     "Gender",
+    "LookupOption",
+    "LookupOptionGroup",
     "SalesLeadType",
     "WorkMode",
     "WorkRecord",

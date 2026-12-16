@@ -14,6 +14,7 @@ from os_oms.routes import (
     departments_router,
     employees_router,
     expenses_router,
+    field_queries_router,
     work_records_router,
 )
 from os_oms.services.work_records import process_due_work_record_reminders
@@ -95,6 +96,7 @@ def create_app() -> FastAPI:
     application.include_router(dar_router)
     application.include_router(expenses_router)
     application.include_router(work_records_router)
+    application.include_router(field_queries_router)
     return application
 
 

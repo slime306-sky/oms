@@ -54,3 +54,12 @@ add_permission("oms.expense.read", "Read an OMS expense request and its attachme
 add_permission("oms.expense.update", "Update an OMS expense request and manage its attachments")
 add_permission("oms.expense.delete", "Delete an OMS expense request")
 add_permission("oms.expense.approve", "Approve or reject OMS expense requests from lower-hierarchy roles")
+
+add_permission("oms.field_query.create", "Create OMS field queries")
+add_permission("oms.field_query.expense.create", "Create OMS expense field queries (sales employees)")
+add_permission("oms.field_query.list", "List own OMS field queries")
+add_permission("oms.field_query.list.all", "List all OMS field queries (back office queue)")
+add_permission("oms.field_query.read", "Read an OMS field query and its history")
+add_permission("oms.field_query.update", "Assign, comment, and update status on OMS field queries")
+add_permission("oms.field_query.approve", "Approve or reject OMS expense field queries")
+add_permission("oms.lookup_option.manage", "Manage OMS field query lookup options")
