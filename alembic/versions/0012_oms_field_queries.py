@@ -149,7 +149,7 @@ def upgrade() -> None:
     lookup_table = sa.table(
         "lookup_option",
         sa.column("id", sa.Uuid()),
-        sa.column("group", sa.String()),
+        sa.column("group", sa.Enum("MODE", "EXPENSE_TYPE", name="lookup_option_group")),
         sa.column("label", sa.String()),
         sa.column("active", sa.Boolean()),
     )
