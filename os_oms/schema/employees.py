@@ -52,6 +52,7 @@ class EmployeeCreateRequest(BaseModel):
     username: str = Field(min_length=1, max_length=150)
     password: str | None = Field(default=None, min_length=8, max_length=128)
     send_verification_otp: bool = True
+    send_face_enrollment_link: bool = True
 
     # ACM role assignment
     role_id: UUID
@@ -110,6 +111,7 @@ class EmployeeCreateResponse(BaseModel):
     is_tms_user: bool
     role_id: UUID | None
     department_ids: list[int]
+    face_enrollment_url: str | None = None
 
 
 class EmployeeUpdateRequest(BaseModel):

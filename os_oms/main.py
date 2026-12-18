@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from os_oms.core.config import settings
 from os_oms.core.database import SessionFactory
 from os_oms.routes import (
+    attendance_router,
     dar_router,
     departments_router,
     employees_router,
@@ -97,6 +98,7 @@ def create_app() -> FastAPI:
     application.include_router(expenses_router)
     application.include_router(work_records_router)
     application.include_router(field_queries_router)
+    application.include_router(attendance_router)
     return application
 
 

@@ -63,3 +63,9 @@ add_permission("oms.field_query.read", "Read an OMS field query and its history"
 add_permission("oms.field_query.update", "Assign, comment, and update status on OMS field queries")
 add_permission("oms.field_query.approve", "Approve or reject OMS expense field queries")
 add_permission("oms.lookup_option.manage", "Manage OMS field query lookup options")
+
+add_permission("oms.attendance.punch", "Punch in and punch out for OMS attendance with face verification")
+add_permission("oms.attendance.list", "View own OMS attendance records, settings, and holidays")
+add_permission("oms.attendance.list.all", "View all employees' OMS attendance records")
+add_permission("oms.attendance.override", "Override employee attendance punch times or statuses when camera/verification fails")
+add_permission("oms.attendance.manage", "Manage OMS attendance settings, holidays, and face enrollment links")

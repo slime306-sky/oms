@@ -24,6 +24,7 @@ from os_oms.model.department import Department
 from os_oms.model.employee import Employee
 from os_oms.model.family_member import FamilyMember
 from os_oms.schema.employees import EmployeeCreateRequest, EmployeeCreateResponse
+from os_oms.services.attendance import issue_face_enrollment_link
 
 
 def _generate_random_password(length: int = 12) -> str:
@@ -269,6 +270,17 @@ async def create_employee_with_auth(
                     detail="Failed to assign ACM role to employee.",
                 ) from error
 
+    face_enrollment_url: str | None = None
+    if payload.send_face_enrollment_link:
+        enrollment_link = await issue_face_enrollment_link(
+            identity.user_id,
+            email=str(payload.email),
+            username=username,
+            employee_code=generated_employee_id,
+            send_email=True,
+        )
+        face_enrollment_url = enrollment_link.enrollment_url
+
     return EmployeeCreateResponse(
         user_id=identity.user_id,
         email=identity.email,
@@ -284,4 +296,5 @@ async def create_employee_with_auth(
         is_tms_user=employee.is_tms_user,
         role_id=payload.role_id,
         department_ids=[dept.id for dept in departments],
+        face_enrollment_url=face_enrollment_url,
     )

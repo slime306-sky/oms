@@ -1,3 +1,10 @@
+from os_oms.model.attendance import (
+    AttendanceHoliday,
+    AttendanceRecord,
+    AttendanceSettings,
+    AttendanceStatus,
+    AttendanceVerificationMethod,
+)
 from os_oms.model.base import Base
 from os_oms.model.category import Category
 from os_oms.model.customer import Customer
@@ -23,6 +30,11 @@ from os_oms.model.work_record import (
 )
 
 __all__ = [
+    "AttendanceHoliday",
+    "AttendanceRecord",
+    "AttendanceSettings",
+    "AttendanceStatus",
+    "AttendanceVerificationMethod",
     "Base",
     "Category",
     "Customer",

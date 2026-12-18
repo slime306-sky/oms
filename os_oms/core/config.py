@@ -51,6 +51,36 @@ class Settings(BaseSettings):
         le=3600,
         validation_alias="OMS_WORK_VERIFICATION_SCHEDULER_POLL_SECONDS",
     )
+    face_verification_secret: SecretStr | None = Field(
+        default=None,
+        validation_alias="FACE_VERIFICATION_SECRET",
+    )
+    face_enrollment_base_url: str = Field(
+        default="/face-enroll",
+        validation_alias="OMS_FACE_ENROLLMENT_BASE_URL",
+    )
+    face_enrollment_ttl_hours: int = Field(
+        default=72,
+        ge=1,
+        le=720,
+        validation_alias="OMS_FACE_ENROLLMENT_TTL_HOURS",
+    )
+    attendance_default_full_day_hours: float = Field(
+        default=8.0,
+        gt=0.0,
+        le=24.0,
+        validation_alias="OMS_ATTENDANCE_FULL_DAY_HOURS",
+    )
+    attendance_default_half_day_hours: float = Field(
+        default=4.0,
+        gt=0.0,
+        le=24.0,
+        validation_alias="OMS_ATTENDANCE_HALF_DAY_HOURS",
+    )
+    attendance_default_timezone: str = Field(
+        default="Asia/Kolkata",
+        validation_alias="OMS_ATTENDANCE_TIMEZONE",
+    )
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),
