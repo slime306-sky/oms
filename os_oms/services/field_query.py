@@ -1,8 +1,9 @@
 from datetime import datetime, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -113,31 +114,42 @@ async def create_field_query(
                 detail=f"Invalid expense type. Allowed values: {', '.join(valid_types)}.",
             )
 
-    query_number = await _generate_query_number(db)
-    query = FieldQuery(
-        query_number=query_number,
-        user_id=user_id,
-        category=payload.category,
-        status=FieldQueryStatus.IN_REVIEW,
-        details=payload.details,
-    )
-    db.add(query)
-    await db.flush()
-
-    db.add(
-        FieldQueryHistory(
-            query_id=query.id,
-            old_status=None,
-            new_status=FieldQueryStatus.IN_REVIEW,
-            changed_by=user_id,
-            comment="Query submitted",
+    for attempt in range(15):
+        query_number = await _generate_query_number(db)
+        if attempt >= 5:
+            today = _utcnow().strftime("%Y%m%d")
+            query_number = f"FQ-{today}-{uuid4().hex[:6].upper()}"
+        query = FieldQuery(
+            query_number=query_number,
+            user_id=user_id,
+            category=payload.category,
+            status=FieldQueryStatus.IN_REVIEW,
+            details=payload.details,
         )
-    )
-    await db.commit()
+        db.add(query)
+        try:
+            await db.flush()
+            db.add(
+                FieldQueryHistory(
+                    query_id=query.id,
+                    old_status=None,
+                    new_status=FieldQueryStatus.IN_REVIEW,
+                    changed_by=user_id,
+                    comment="Query submitted",
+                )
+            )
+            await db.commit()
+            loaded = await load_field_query(db, query.id)
+            assert loaded is not None
+            return loaded
+        except IntegrityError:
+            await db.rollback()
+            continue
 
-    loaded = await load_field_query(db, query.id)
-    assert loaded is not None
-    return loaded
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Could not allocate a unique query number. Please retry.",
+    )
 
 
 async def decide_expense_query(
@@ -158,24 +170,46 @@ async def decide_expense_query(
         )
 
     now = _utcnow()
-    old_status = query.status
-    query.approved_by = approver_id
-    query.approved_at = now
-
     if payload.decision == "approve":
-        query.status = FieldQueryStatus.IN_PROGRESS
+        new_status = FieldQueryStatus.IN_PROGRESS
         history_comment = payload.comment or "Expense approved"
+        update_values = {
+            "status": new_status,
+            "approved_by": approver_id,
+            "approved_at": now,
+        }
     else:
-        query.status = FieldQueryStatus.REJECTED
-        query.rejection_reason = payload.rejection_reason
-        query.resolved_at = now
+        new_status = FieldQueryStatus.REJECTED
         history_comment = payload.rejection_reason
+        update_values = {
+            "status": new_status,
+            "approved_by": approver_id,
+            "approved_at": now,
+            "rejection_reason": payload.rejection_reason,
+            "resolved_at": now,
+        }
+
+    result = await db.execute(
+        update(FieldQuery)
+        .where(
+            FieldQuery.id == query.id,
+            FieldQuery.category == FieldQueryCategory.EXPENSE,
+            FieldQuery.status == FieldQueryStatus.IN_REVIEW,
+        )
+        .values(**update_values)
+    )
+    if result.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Expense requests can only be approved or rejected while In review.",
+        )
 
     db.add(
         FieldQueryHistory(
             query_id=query.id,
-            old_status=old_status,
-            new_status=query.status,
+            old_status=FieldQueryStatus.IN_REVIEW,
+            new_status=new_status,
             changed_by=approver_id,
             comment=history_comment,
         )
