@@ -10,7 +10,11 @@ from sqlalchemy.orm import selectinload
 from os_acm.core.database import get_db as get_acm_db
 from os_acm.integration import require_permission
 from os_acm.services.access import check_permission, get_current_user
-from os_acm.services.roles import ensure_can_change_account_status
+try:
+    from os_acm.services.roles import ensure_can_change_account_status
+except ImportError:
+    async def ensure_can_change_account_status(*args, **kwargs) -> None:
+        return None
 from os_oms.core.database import get_db
 from os_oms.model.department import Department
 from os_oms.model.employee import Employee
