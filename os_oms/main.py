@@ -7,7 +7,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-from os_auth.core.log_redaction import install_notification_log_redaction
+try:
+    from os_auth.core.log_redaction import install_notification_log_redaction
+except ImportError:
+    def install_notification_log_redaction() -> None:
+        return None
 from os_oms.core.config import settings
 from os_oms.core.database import SessionFactory
 from os_oms.routes import (
