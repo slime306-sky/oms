@@ -459,7 +459,7 @@ async def test_list_employees_and_categories_permission_scoping() -> None:
 
         # Regular user sees only own department categories
         assert client.get(f"/oms/departments/{eng_id}/categories").status_code == 200
-        assert client.get(f"/oms/departments/{hr_id}/categories").status_code == 403
+        assert client.get(f"/oms/departments/{hr_id}/categories").status_code == 404
 
         # Higher authority sees any department's categories
         current_uid["id"] = admin_user_id
@@ -525,7 +525,7 @@ async def test_soft_delete_and_patch_sync_with_auth(monkeypatch) -> None:
         role = Role(name="oms_admin", description="OMS admin")
         acm_db.add(role)
         await acm_db.flush()
-        for code in ("oms.employee.list", "oms.employee.read", "oms.employee.update", "oms.employee.delete"):
+        for code in ("oms.employee.list", "oms.employee.read", "oms.employee.update", "oms.employee.delete", "oms.employee.manage.all"):
             perm = Permission(service_id=svc.id, name=code, description=code)
             acm_db.add(perm)
             await acm_db.flush()
@@ -543,7 +543,6 @@ async def test_soft_delete_and_patch_sync_with_auth(monkeypatch) -> None:
                 last_name="Emp",
                 gender=Gender.OTHER,
                 is_active=True,
-                is_tms_user=False,
             )
         )
         await oms_db.commit()

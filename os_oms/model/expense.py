@@ -76,6 +76,12 @@ class Expense(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     advance_amount = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
     net_payable = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
 
+    # Authorship. created_by is empty only on expenses that predate these columns.
+    created_by = Column(Uuid, nullable=True)
+    updated_by = Column(Uuid, nullable=True)
+    # Goes up with every change, so that a review applies to exactly what was reviewed.
+    version = Column(Integer, nullable=False, default=1, server_default="1")
+
     # Approval workflow
     status = Column(
         SQLEnum(ExpenseStatus, name="expense_status"),

@@ -94,6 +94,7 @@ async def _setup_field_query_test_env():
             "oms.field_query.list.all",
             "oms.field_query.read",
             "oms.field_query.update",
+            "oms.field_query.manage.all",
             "oms.field_query.approve",
             "oms.lookup_option.manage",
         ]
@@ -117,6 +118,7 @@ async def _setup_field_query_test_env():
                 "oms.field_query.list.all",
                 "oms.field_query.read",
                 "oms.field_query.update",
+                "oms.field_query.manage.all",
                 "oms.field_query.approve",
             ],
             "field_admin": ["oms.lookup_option.manage", "oms.field_query.list.all"],

@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
+from os_auth.core.log_redaction import install_notification_log_redaction
 from os_oms.core.config import settings
 from os_oms.core.database import SessionFactory
 from os_oms.routes import (
@@ -19,6 +20,7 @@ from os_oms.routes import (
     work_records_router,
 )
 from os_oms.services.work_records import process_due_work_record_reminders
+from os_oms.utils.limits import BodySizeLimitMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +30,11 @@ async def _work_reminder_loop(stop_event: asyncio.Event) -> None:
         try:
             async with SessionFactory() as session:
                 await process_due_work_record_reminders(session)
-        except Exception:
-            logger.exception("Error while processing automated work verification reminders")
+        except Exception as error:
+            # The message or traceback could contain a verification link.
+            logger.error(
+                "Automated work verification reminders failed: %s", type(error).__name__
+            )
         try:
             await asyncio.wait_for(
                 stop_event.wait(),
@@ -55,7 +60,14 @@ async def _lifespan(_application: FastAPI):
 
 def create_app() -> FastAPI:
     """Create the OMS FastAPI application."""
+    install_notification_log_redaction()
     application = FastAPI(title="OMS Module", lifespan=_lifespan)
+    application.add_middleware(
+        BodySizeLimitMiddleware,
+        max_body_bytes=1024 * 1024,
+        # Leave room for the form fields around the files.
+        max_upload_bytes=settings.upload_max_total_size_bytes + 1024 * 1024,
+    )
 
     allowed_origins = [
         origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "").split(",") if origin.strip()

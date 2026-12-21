@@ -29,6 +29,7 @@ from os_oms.services.expenses import (
     update_expense,
     upload_expense_attachments,
 )
+from os_oms.utils.uploads import attachment_response
 
 router = APIRouter(prefix="/oms/expenses", tags=["oms-expenses"])
 
@@ -40,15 +41,18 @@ async def _load_authorized_expense(
     user_id: UUID,
     *,
     allow_approver: bool = False,
+    write: bool = False,
 ) -> Expense:
-    expense = await load_expense_with_attachments(db, expense_id)
+    expense = await load_expense_with_attachments(db, expense_id, for_update=write)
     if expense is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Expense not found.",
         )
     if expense.reporty_id != user_id:
-        can_access_all = await check_permission(acm_db, user_id, "oms.expense.list.all")
+        can_access_all = await check_permission(
+            acm_db, user_id, "oms.expense.manage.all" if write else "oms.expense.list.all"
+        )
         if not can_access_all and allow_approver:
             can_access_all = await check_permission(acm_db, user_id, "oms.expense.approve")
         if not can_access_all:
@@ -67,7 +71,7 @@ async def create_expense_route(
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> ExpenseResponse:
     """Create a new expense request (optionally linked to a DAR entry)."""
-    can_manage_all = await check_permission(acm_db, user.id, "oms.expense.list.all")
+    can_manage_all = await check_permission(acm_db, user.id, "oms.expense.manage.all")
     expense = await create_expense(
         db,
         payload,
@@ -165,9 +169,11 @@ async def update_expense_route(
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> ExpenseResponse:
     """Update a pending expense request."""
-    expense = await _load_authorized_expense(db, acm_db, expense_id, user.id)
-    can_manage_all = await check_permission(acm_db, user.id, "oms.expense.list.all")
-    updated = await update_expense(db, expense, payload, can_manage_all=can_manage_all)
+    expense = await _load_authorized_expense(db, acm_db, expense_id, user.id, write=True)
+    can_manage_all = await check_permission(acm_db, user.id, "oms.expense.manage.all")
+    updated = await update_expense(
+        db, expense, payload, current_user_id=user.id, can_manage_all=can_manage_all
+    )
     return ExpenseResponse.model_validate(updated)
 
 
@@ -179,7 +185,7 @@ async def delete_expense_route(
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Response:
     """Delete a pending expense request."""
-    expense = await _load_authorized_expense(db, acm_db, expense_id, user.id)
+    expense = await _load_authorized_expense(db, acm_db, expense_id, user.id, write=True)
     await delete_expense(db, expense)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -192,8 +198,12 @@ async def review_expense_route(
     db: AsyncSession = Depends(get_db),
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> ExpenseResponse:
-    """Approve or reject a pending expense (requires higher ACM role level than submitter)."""
-    expense = await load_expense_with_attachments(db, expense_id)
+    """Approve or reject the reviewed version of a pending expense.
+
+    The reviewer needs a higher ACM role level than the submitter and must not have entered
+    or edited the claim.
+    """
+    expense = await load_expense_with_attachments(db, expense_id, for_update=True)
     if expense is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -228,7 +238,7 @@ async def upload_expense_attachments_route(
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> list[ExpenseAttachmentResponse]:
     """Upload one or more receipt/bill attachments (images or PDFs) to a pending expense."""
-    expense = await _load_authorized_expense(db, acm_db, expense_id, user.id)
+    expense = await _load_authorized_expense(db, acm_db, expense_id, user.id, write=True)
     attachments = await upload_expense_attachments(
         db, expense, files, uploaded_by=user.id
     )
@@ -263,11 +273,7 @@ async def download_expense_attachment_route(
             detail="Attachment not found.",
         )
     file_path = resolve_expense_attachment_file(attachment)
-    return FileResponse(
-        path=file_path,
-        media_type=attachment.content_type,
-        filename=attachment.file_name,
-    )
+    return attachment_response(file_path, attachment.content_type, attachment.file_name)
 
 
 @router.delete(
@@ -282,6 +288,6 @@ async def delete_expense_attachment_route(
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Response:
     """Delete a receipt/bill attachment from a pending expense."""
-    expense = await _load_authorized_expense(db, acm_db, expense_id, user.id)
-    await delete_expense_attachment(db, expense, attachment_id)
+    expense = await _load_authorized_expense(db, acm_db, expense_id, user.id, write=True)
+    await delete_expense_attachment(db, expense, attachment_id, current_user_id=user.id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

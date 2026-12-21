@@ -1,6 +1,7 @@
 import os
 
-from pydantic import Field, SecretStr, field_validator
+from cryptography.fernet import Fernet
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -28,6 +29,15 @@ class Settings(BaseSettings):
         default=10 * 1024 * 1024,
         ge=1,
         validation_alias="OMS_EXPENSE_ATTACHMENT_MAX_FILE_SIZE_BYTES",
+    )
+    upload_max_files_per_request: int = Field(
+        default=10, ge=1, validation_alias="OMS_UPLOAD_MAX_FILES_PER_REQUEST"
+    )
+    upload_max_files_per_record: int = Field(
+        default=50, ge=1, validation_alias="OMS_UPLOAD_MAX_FILES_PER_RECORD"
+    )
+    upload_max_total_size_bytes: int = Field(
+        default=50 * 1024 * 1024, ge=1, validation_alias="OMS_UPLOAD_MAX_TOTAL_SIZE_BYTES"
     )
     work_verification_base_url: str = Field(
         default="/oms/work-records/verify",
@@ -86,6 +96,8 @@ class Settings(BaseSettings):
         env_file=(".env", "../.env"),
         extra="ignore",
         validate_default=True,
+        # A failed startup must not print the configured secrets.
+        hide_input_in_errors=True,
     )
 
     @field_validator("app_env")
@@ -111,6 +123,18 @@ class Settings(BaseSettings):
         if value.startswith("sqlite://") and not value.startswith("sqlite+aiosqlite://"):
             return "sqlite+aiosqlite://" + value[len("sqlite://") :]
         return value
+
+    @model_validator(mode="after")
+    def validate_encryption_key(self) -> "Settings":
+        key = self.encryption_key.get_secret_value() if self.encryption_key else ""
+        if key:
+            try:
+                Fernet(key)
+            except ValueError:
+                raise ValueError("OMS_ENCRYPTION_KEY is not a valid Fernet key.") from None
+        elif self.app_env == "production":
+            raise ValueError("OMS_ENCRYPTION_KEY must be configured in production.")
+        return self
 
 
 settings = Settings()

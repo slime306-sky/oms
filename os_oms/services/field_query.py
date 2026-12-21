@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from os_acm.services.access import get_user_role_level
 from os_oms.model.employee import Employee
 from os_oms.model.field_query import (
     FieldQuery,
@@ -77,14 +78,18 @@ async def _generate_query_number(db: AsyncSession) -> str:
         candidate = f"{prefix}{seq:04d}"
 
 
-async def load_field_query(db: AsyncSession, query_id: UUID) -> FieldQuery | None:
-    result = await db.execute(
+async def load_field_query(
+    db: AsyncSession, query_id: UUID, *, for_update: bool = False
+) -> FieldQuery | None:
+    statement = (
         select(FieldQuery)
         .options(selectinload(FieldQuery.history))
         .where(FieldQuery.id == query_id)
         .execution_options(populate_existing=True)
     )
-    return result.scalar_one_or_none()
+    if for_update:
+        statement = statement.with_for_update()
+    return (await db.execute(statement)).scalar_one_or_none()
 
 
 async def create_field_query(
@@ -154,6 +159,7 @@ async def create_field_query(
 
 async def decide_expense_query(
     db: AsyncSession,
+    acm_db: AsyncSession,
     query: FieldQuery,
     payload: ExpenseDecisionRequest,
     approver_id: UUID,
@@ -162,6 +168,17 @@ async def decide_expense_query(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Expense approval applies only to expense queries.",
+        )
+    if approver_id == query.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You cannot approve or reject your own expense request.",
+        )
+    approver_level = await get_user_role_level(acm_db, approver_id)
+    if approver_level < await get_user_role_level(acm_db, query.user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You cannot decide an expense request from someone above your level.",
         )
     if query.status != FieldQueryStatus.IN_REVIEW:
         raise HTTPException(
@@ -226,13 +243,34 @@ async def update_field_query(
     query: FieldQuery,
     payload: FieldQueryUpdate,
     actor_id: UUID,
+    *,
+    can_manage_all: bool,
 ) -> FieldQuery:
+    """Process a query as a manager or its assignee. Its submitter may only comment."""
+    if not can_manage_all:
+        is_assignee = actor_id == query.assigned_to
+        processes = payload.status is not None or payload.resolution_note is not None
+        if (
+            (not is_assignee and actor_id != query.user_id)
+            or (processes and not is_assignee)
+            or payload.assigned_to is not None
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not allowed to process this field query.",
+            )
+
     if payload.assigned_to is not None:
         assignee = await db.get(Employee, payload.assigned_to)
         if assignee is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Assigned employee not found.",
+            )
+        if not assignee.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An inactive employee cannot be assigned work.",
             )
         query.assigned_to = payload.assigned_to
 

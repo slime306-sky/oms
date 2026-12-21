@@ -1,8 +1,6 @@
 import hashlib
 import logging
-import mimetypes
 import os
-import re
 import secrets
 import shutil
 from datetime import UTC, datetime, timedelta
@@ -13,7 +11,7 @@ from uuid import UUID, uuid4
 import kathayati
 from fastapi import HTTPException, UploadFile, status
 from sqlalchemy import func, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -40,11 +38,12 @@ from os_oms.schema.work_records import (
     WorkVerificationConfirmResponse,
     WorkVerificationLinkRequest,
     WorkVerificationLinkResponse,
+    WorkVerificationPreviewResponse,
 )
+from os_oms.utils.uploads import discard_uploads, store_uploads
 
 logger = logging.getLogger(__name__)
 
-_SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,15}$")
 _DOCUMENT_MIME_PREFIXES = (
     "application/pdf",
     "application/msword",
@@ -52,7 +51,8 @@ _DOCUMENT_MIME_PREFIXES = (
     "application/vnd.ms-",
     "text/",
 )
-_CHUNK_SIZE = 64 * 1024
+
+_INVALID_LINK = "Invalid, expired, or already used verification link."
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -80,13 +80,6 @@ def _classify_file_category(content_type: str) -> str:
     if lowered.startswith(_DOCUMENT_MIME_PREFIXES):
         return "document"
     return "other"
-
-
-def _safe_extension(filename: str) -> str:
-    ext = Path(filename).suffix.lower()
-    if ext and _SAFE_EXT_RE.match(ext):
-        return ext
-    return ""
 
 
 def _compute_verification_status(checks: list[dict[str, Any]]) -> WorkVerificationStatus:
@@ -146,6 +139,55 @@ def reconcile_activity_checks(
     if changed:
         record.activity_checks = updated_checks
     return changed
+
+
+def _has_lapsed_check(record: WorkRecord, now: datetime) -> bool:
+    expires_at = record.active_verification_expires_at
+    if expires_at is not None and _as_utc(expires_at) <= now:
+        return True
+    return any(
+        item.get("status") == "pending" and _parse_iso_utc(item["expires_at"]) <= now
+        for item in (record.activity_checks or [])
+    )
+
+
+async def save_lapsed_checks(db: AsyncSession, records: list[WorkRecord]) -> None:
+    """Mark lapsed checks on records that are about to be shown.
+
+    The affected rows are locked and read again first, so that viewing a record never
+    overwrites a confirmation that arrives at the same moment.
+    """
+    now = datetime.now(UTC)
+    lapsed = [record for record in records if _has_lapsed_check(record, now)]
+    if not lapsed:
+        return
+    await db.execute(
+        select(WorkRecord)
+        .where(WorkRecord.id.in_([record.id for record in lapsed]))
+        .order_by(WorkRecord.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    for record in lapsed:
+        reconcile_activity_checks(record, now=now)
+    await db.commit()
+    for record in lapsed:
+        await db.refresh(record)
+
+
+async def cancel_pending_checks(db: AsyncSession, employee_id: UUID) -> None:
+    """Expire an employee's open verification links. The caller commits."""
+    records = await db.scalars(
+        select(WorkRecord)
+        .where(
+            WorkRecord.employee_id == employee_id,
+            WorkRecord.status == WorkRecordStatus.ACTIVE,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    for record in records:
+        reconcile_activity_checks(record, expire_all_pending=True)
 
 
 def serialize_work_record(
@@ -224,12 +266,15 @@ def serialize_work_record(
         title=record.title,
         notes=record.notes,
         dar_entry_id=record.dar_entry_id,
+        tms_task_id=record.tms_task_id,
         clock_in_at=clock_in,
         clock_out_at=clock_out,
         duration_hours=record.duration_hours,
         duration_minutes=record.duration_minutes,
         total_minutes=record.total_minutes,
         end_reason=record.end_reason,
+        time_correction_reason=record.time_correction_reason,
+        time_corrected_by=record.time_corrected_by,
         elapsed_hours=elapsed_hours,
         elapsed_minutes=elapsed_minutes,
         elapsed_total_minutes=elapsed_total,
@@ -264,6 +309,25 @@ def _lookup_auth_email(employee_id: UUID) -> str | None:
         return None
 
 
+def _lookup_active_auth_user_id(email: str) -> UUID | None:
+    with AuthSessionLocal() as auth_db:
+        user = (
+            auth_db.query(AuthUser).filter(func.lower(AuthUser.email) == email.lower()).first()
+        )
+        return user.user_id if user is not None and user.is_active else None
+
+
+async def _validate_recipient(db: AsyncSession, email: str) -> None:
+    """Only let a check go to the login email of an active employee."""
+    user_id = await run_in_threadpool(_lookup_active_auth_user_id, email)
+    employee = await db.get(Employee, user_id) if user_id is not None else None
+    if employee is None or not employee.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="recipient_email must belong to an active employee.",
+        )
+
+
 def _send_work_verification_email(
     recipient_email: str,
     employee_name: str,
@@ -286,7 +350,9 @@ def _send_work_verification_email(
     )
 
 
-async def _validate_dar_entry(db: AsyncSession, dar_entry_id: UUID | None) -> None:
+async def _validate_dar_entry(
+    db: AsyncSession, dar_entry_id: UUID | None, employee_id: UUID
+) -> None:
     if dar_entry_id is None:
         return
     dar_entry = await db.get(DarEntry, dar_entry_id)
@@ -295,6 +361,39 @@ async def _validate_dar_entry(db: AsyncSession, dar_entry_id: UUID | None) -> No
             status_code=status.HTTP_404_NOT_FOUND,
             detail="DAR entry not found.",
         )
+    if dar_entry.reporty_id != employee_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="The DAR entry belongs to another employee.",
+        )
+
+
+def _corrected_time(
+    requested: datetime | None,
+    reason: str | None,
+    *,
+    employee_id: UUID,
+    current_user_id: UUID,
+    can_manage_all: bool,
+) -> datetime | None:
+    """Return a manager's time correction for someone else's record, or None for server time.
+
+    Times sent by employees for their own record come from their device and are ignored.
+    """
+    if requested is None or employee_id == current_user_id or not can_manage_all:
+        return None
+    if not (reason or "").strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="correction_reason is required when setting a time for another employee.",
+        )
+    corrected = _as_utc(requested)
+    if corrected > datetime.now(UTC):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="A corrected time cannot be in the future.",
+        )
+    return corrected
 
 
 async def clock_in_work_record(
@@ -311,28 +410,42 @@ async def clock_in_work_record(
             detail="Cannot clock in on behalf of another employee.",
         )
 
-    employee = await db.get(Employee, target_employee_id)
+    # Locking the employee makes simultaneous clock-ins wait for each other.
+    employee = await db.get(Employee, target_employee_id, with_for_update=True)
     if employee is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Employee not found.",
         )
+    if not employee.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Inactive employees cannot clock in.",
+        )
 
-    await _validate_dar_entry(db, payload.dar_entry_id)
+    await _validate_dar_entry(db, payload.dar_entry_id, target_employee_id)
 
+    already_active = HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="Employee already has an active work session. Clock out before starting a new one.",
+    )
     active_session = await db.scalar(
-        select(WorkRecord).where(
+        select(WorkRecord.id).where(
             WorkRecord.employee_id == target_employee_id,
             WorkRecord.status == WorkRecordStatus.ACTIVE,
         )
     )
     if active_session is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Employee already has an active work session. Clock out before starting a new one.",
-        )
+        raise already_active
 
-    clock_in_at = _as_utc(payload.clock_in_at) if payload.clock_in_at else datetime.now(UTC)
+    corrected_at = _corrected_time(
+        payload.clock_in_at,
+        payload.correction_reason,
+        employee_id=target_employee_id,
+        current_user_id=current_user_id,
+        can_manage_all=can_manage_all,
+    )
+    clock_in_at = corrected_at or datetime.now(UTC)
     work_date = clock_in_at.date()
 
     max_session_no = await db.scalar(
@@ -352,7 +465,12 @@ async def clock_in_work_record(
         title=payload.title,
         notes=payload.notes,
         dar_entry_id=payload.dar_entry_id,
+        tms_task_id=payload.tms_task_id,
         clock_in_at=clock_in_at,
+        time_correction_reason=(
+            f"Clock-in: {payload.correction_reason}" if corrected_at is not None else None
+        ),
+        time_corrected_by=current_user_id if corrected_at is not None else None,
         verification_status=WorkVerificationStatus.NOT_REQUESTED,
         activity_checks=[],
         proof_attachments=[],
@@ -360,7 +478,11 @@ async def clock_in_work_record(
         updated_by=current_user_id,
     )
     db.add(record)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as error:
+        await db.rollback()
+        raise already_active from error
     await db.refresh(record)
     return record
 
@@ -371,6 +493,7 @@ async def clock_out_work_record(
     payload: WorkClockOutRequest | None,
     *,
     current_user_id: UUID,
+    can_manage_all: bool,
 ) -> WorkRecord:
     if record.status != WorkRecordStatus.ACTIVE:
         raise HTTPException(
@@ -379,11 +502,18 @@ async def clock_out_work_record(
         )
 
     clock_in_at = _as_utc(record.clock_in_at)
-    clock_out_at = (
-        _as_utc(payload.clock_out_at)
-        if payload is not None and payload.clock_out_at is not None
-        else datetime.now(UTC)
+    corrected_at = (
+        _corrected_time(
+            payload.clock_out_at,
+            payload.correction_reason,
+            employee_id=record.employee_id,
+            current_user_id=current_user_id,
+            can_manage_all=can_manage_all,
+        )
+        if payload is not None
+        else None
     )
+    clock_out_at = corrected_at or max(datetime.now(UTC), clock_in_at)
     if clock_out_at < clock_in_at:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -391,9 +521,11 @@ async def clock_out_work_record(
         )
 
     if payload is not None:
-        update_data = payload.model_dump(exclude_unset=True, exclude={"clock_out_at"})
+        update_data = payload.model_dump(
+            exclude_unset=True, exclude={"clock_out_at", "correction_reason"}
+        )
         if "dar_entry_id" in update_data:
-            await _validate_dar_entry(db, update_data["dar_entry_id"])
+            await _validate_dar_entry(db, update_data["dar_entry_id"], record.employee_id)
         for field, value in update_data.items():
             setattr(record, field, value)
 
@@ -405,6 +537,10 @@ async def clock_out_work_record(
     record.duration_minutes = total_minutes % 60
     record.status = WorkRecordStatus.COMPLETED
     record.end_reason = "manual_clock_out"
+    if corrected_at is not None:
+        reasons = [record.time_correction_reason, f"Clock-out: {payload.correction_reason}"]
+        record.time_correction_reason = "\n".join(reason for reason in reasons if reason)
+        record.time_corrected_by = current_user_id
     record.updated_by = current_user_id
 
     reconcile_activity_checks(record, now=clock_out_at, expire_all_pending=True)
@@ -414,6 +550,14 @@ async def clock_out_work_record(
     return record
 
 
+def _ensure_not_completed(record: WorkRecord) -> None:
+    if record.status == WorkRecordStatus.COMPLETED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A completed work record and its proofs cannot be changed.",
+        )
+
+
 async def update_work_record(
     db: AsyncSession,
     record: WorkRecord,
@@ -421,9 +565,10 @@ async def update_work_record(
     *,
     current_user_id: UUID,
 ) -> WorkRecord:
+    _ensure_not_completed(record)
     update_data = payload.model_dump(exclude_unset=True)
     if "dar_entry_id" in update_data:
-        await _validate_dar_entry(db, update_data["dar_entry_id"])
+        await _validate_dar_entry(db, update_data["dar_entry_id"], record.employee_id)
     for field, value in update_data.items():
         setattr(record, field, value)
     record.updated_by = current_user_id
@@ -439,13 +584,27 @@ async def create_verification_link(
     record: WorkRecord,
     payload: WorkVerificationLinkRequest,
     *,
-    sent_by_user_id: UUID,
+    sent_by_user_id: UUID | None,
 ) -> WorkVerificationLinkResponse:
+    """Replace any open check with a new one. ``sent_by_user_id`` is None for the scheduler."""
+    if sent_by_user_id == record.employee_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You cannot request a verification link for your own work.",
+        )
     if record.status != WorkRecordStatus.ACTIVE:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Cannot send an activity verification link for a completed work session.",
         )
+    employee = await db.get(Employee, record.employee_id)
+    if employee is None or not employee.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot send a verification link for an inactive employee.",
+        )
+    if payload.recipient_email:
+        await _validate_recipient(db, payload.recipient_email)
 
     now = datetime.now(UTC)
     reconcile_activity_checks(record, now=now)
@@ -477,12 +636,7 @@ async def create_verification_link(
         if not recipient_email:
             email_error = "No recipient email found for employee."
         else:
-            employee = await db.get(Employee, record.employee_id)
-            employee_name = (
-                f"{employee.first_name} {employee.last_name}".strip()
-                if employee is not None
-                else "Employee"
-            )
+            employee_name = f"{employee.first_name} {employee.last_name}".strip()
             try:
                 await run_in_threadpool(
                     _send_work_verification_email,
@@ -494,10 +648,11 @@ async def create_verification_link(
                 )
                 email_sent = True
             except (kathayati.NotifyError, SQLAlchemyError, OSError, ValueError) as exc:
+                # The error itself can contain the verification link.
                 logger.warning(
-                    "Failed to queue work activity verification email for record %s: %s",
+                    "Work activity verification email for record %s could not be queued: %s",
                     record.id,
-                    exc,
+                    type(exc).__name__,
                 )
                 email_error = "Verification email could not be queued."
 
@@ -509,7 +664,7 @@ async def create_verification_link(
             "expires_at": expires_at.isoformat(),
             "verified_at": None,
             "status": "pending",
-            "sent_by": str(sent_by_user_id),
+            "sent_by": str(sent_by_user_id) if sent_by_user_id is not None else "system",
             "recipient_email": recipient_email,
             "email_sent": email_sent,
             "email_error": email_error,
@@ -524,7 +679,8 @@ async def create_verification_link(
     record.active_verification_token_hash = token_hash
     record.active_verification_expires_at = expires_at
     record.verification_status = WorkVerificationStatus.PENDING
-    record.updated_by = sent_by_user_id
+    if sent_by_user_id is not None:
+        record.updated_by = sent_by_user_id
 
     await db.commit()
     await db.refresh(record)
@@ -542,6 +698,33 @@ async def create_verification_link(
     )
 
 
+async def preview_verification(
+    db: AsyncSession, raw_token: str
+) -> WorkVerificationPreviewResponse:
+    """Describe a verification link without using it up or changing anything."""
+    record = await db.scalar(
+        select(WorkRecord).where(
+            WorkRecord.active_verification_token_hash == _hash_token(raw_token)
+        )
+    )
+    if record is None or record.active_verification_expires_at is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_INVALID_LINK)
+    if record.status != WorkRecordStatus.ACTIVE:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Work session is already clocked out."
+        )
+    expires_at = _as_utc(record.active_verification_expires_at)
+    if expires_at <= datetime.now(UTC):
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE, detail="Verification link has expired."
+        )
+    return WorkVerificationPreviewResponse(
+        work_date=record.work_date,
+        clock_in_at=_as_utc(record.clock_in_at),
+        expires_at=expires_at,
+    )
+
+
 async def verify_work_record_token(
     db: AsyncSession,
     raw_token: str,
@@ -551,14 +734,14 @@ async def verify_work_record_token(
     user_agent: str | None = None,
 ) -> WorkVerificationConfirmResponse:
     token_hash = _hash_token(raw_token)
+    # A second request for the same link waits here and then no longer finds the token.
     record = await db.scalar(
-        select(WorkRecord).where(WorkRecord.active_verification_token_hash == token_hash)
+        select(WorkRecord)
+        .where(WorkRecord.active_verification_token_hash == token_hash)
+        .with_for_update()
     )
     if record is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Invalid, expired, or already used verification link.",
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_INVALID_LINK)
 
     now = datetime.now(UTC)
 
@@ -568,6 +751,15 @@ async def verify_work_record_token(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Work session is already clocked out.",
+        )
+
+    employee = await db.get(Employee, record.employee_id)
+    if employee is None or not employee.is_active:
+        reconcile_activity_checks(record, now=now, expire_all_pending=True)
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This employee is no longer active.",
         )
 
     if (
@@ -589,15 +781,12 @@ async def verify_work_record_token(
             item["verified_at"] = now.isoformat()
             item["verification_note"] = verification_note
             item["verified_ip"] = client_ip
-            item["verified_user_agent"] = user_agent
+            item["verified_user_agent"] = user_agent[:500] if user_agent else None
             matched_check_id = item["check_id"]
             break
 
     if matched_check_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Invalid, expired, or already used verification link.",
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_INVALID_LINK)
 
     record.activity_checks = checks
     record.active_verification_token_hash = None
@@ -630,95 +819,45 @@ async def upload_work_proofs(
     caption: str | None,
     uploaded_by: UUID,
 ) -> WorkRecord:
-    if not files:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="At least one proof file must be uploaded.",
-        )
-
+    _ensure_not_completed(record)
+    existing = list(record.proof_attachments or [])
     storage_root = _storage_root()
-    record_dir = (storage_root / str(record.id)).resolve()
-    if not record_dir.is_relative_to(storage_root):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid storage directory path.",
-        )
-    record_dir.mkdir(parents=True, exist_ok=True)
-
-    max_size = settings.work_proof_max_file_size_bytes
-    written_paths: list[Path] = []
-    new_metadata: list[dict[str, Any]] = []
+    uploads = await store_uploads(
+        files,
+        storage_root=storage_root,
+        record_id=record.id,
+        existing_count=len(existing),
+        max_file_bytes=settings.work_proof_max_file_size_bytes,
+        allow_documents=True,
+        fallback_name="proof",
+    )
     now = datetime.now(UTC)
-
     try:
-        for upload in files:
-            raw_name = upload.filename or "proof"
-            original_filename = Path(raw_name).name or "proof"
-            ext = _safe_extension(original_filename)
-            proof_id = str(uuid4())
-            stored_filename = f"{proof_id}{ext}"
-            target_path = (record_dir / stored_filename).resolve()
-            if not target_path.is_relative_to(storage_root):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid proof file path.",
-                )
-
-            hasher = hashlib.sha256()
-            total_bytes = 0
-            written_paths.append(target_path)
-
-            with target_path.open("wb") as out_file:
-                while True:
-                    chunk = await upload.read(_CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    total_bytes += len(chunk)
-                    if total_bytes > max_size:
-                        raise HTTPException(
-                            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                            detail=(
-                                f"File '{original_filename}' exceeds maximum allowed size of "
-                                f"{max_size} bytes."
-                            ),
-                        )
-                    hasher.update(chunk)
-                    out_file.write(chunk)
-
-            if total_bytes == 0:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"File '{original_filename}' is empty.",
-                )
-
-            guessed_mime, _ = mimetypes.guess_type(original_filename)
-            content_type = upload.content_type or guessed_mime or "application/octet-stream"
-            new_metadata.append(
+        record.proof_attachments = [
+            *existing,
+            *(
                 {
-                    "id": proof_id,
-                    "original_filename": original_filename,
-                    "stored_filename": stored_filename,
-                    "storage_rel_path": f"{record.id}/{stored_filename}",
-                    "content_type": content_type,
-                    "file_size": total_bytes,
-                    "sha256": hasher.hexdigest(),
-                    "file_category": _classify_file_category(content_type),
+                    "id": Path(upload.stored_filename).stem,
+                    "original_filename": upload.original_filename,
+                    "stored_filename": upload.stored_filename,
+                    "storage_rel_path": f"{record.id}/{upload.stored_filename}",
+                    "content_type": upload.content_type,
+                    "file_size": upload.file_size,
+                    "sha256": upload.sha256,
+                    "file_category": _classify_file_category(upload.content_type),
                     "caption": caption,
                     "uploaded_by": str(uploaded_by),
                     "uploaded_at": now.isoformat(),
                 }
-            )
-    except Exception:
-        for path in written_paths:
-            path.unlink(missing_ok=True)
+                for upload in uploads
+            ),
+        ]
+        record.updated_by = uploaded_by
+        reconcile_activity_checks(record, now=now)
+        await db.commit()
+    except BaseException:
+        discard_uploads(storage_root / str(record.id), uploads)
         raise
-
-    existing = list(record.proof_attachments or [])
-    record.proof_attachments = [*existing, *new_metadata]
-    record.updated_by = uploaded_by
-    reconcile_activity_checks(record, now=now)
-
-    await db.commit()
     await db.refresh(record)
     return record
 
@@ -751,6 +890,7 @@ async def delete_work_proof(
     *,
     updated_by: UUID,
 ) -> WorkRecord:
+    _ensure_not_completed(record)
     existing = list(record.proof_attachments or [])
     target = next((item for item in existing if item.get("id") == proof_id), None)
     if target is None:
@@ -759,26 +899,29 @@ async def delete_work_proof(
             detail="Proof attachment not found.",
         )
 
+    record.proof_attachments = [item for item in existing if item.get("id") != proof_id]
+    record.updated_by = updated_by
+    await db.commit()
+
     storage_root = _storage_root()
     file_path = (storage_root / target["storage_rel_path"]).resolve()
     if file_path.is_relative_to(storage_root):
         file_path.unlink(missing_ok=True)
-
-    record.proof_attachments = [item for item in existing if item.get("id") != proof_id]
-    record.updated_by = updated_by
-    await db.commit()
     await db.refresh(record)
     return record
 
 
-async def delete_work_record(db: AsyncSession, record: WorkRecord) -> None:
-    storage_root = _storage_root()
-    record_dir = (storage_root / str(record.id)).resolve()
-    if record_dir.is_relative_to(storage_root) and record_dir.exists():
-        shutil.rmtree(record_dir, ignore_errors=True)
+async def delete_work_record(
+    db: AsyncSession, record: WorkRecord, *, current_user_id: UUID
+) -> None:
+    if record.employee_id == current_user_id:
+        # Access to other people's records already requires oms.work_record.manage.all.
+        _ensure_not_completed(record)
 
+    record_dir = _storage_root() / str(record.id)
     await db.delete(record)
     await db.commit()
+    shutil.rmtree(record_dir, ignore_errors=True)
 
 
 def _serialize_settings(row: WorkRecordSettings) -> WorkRecordSettingsResponse:
@@ -843,16 +986,28 @@ async def process_due_work_record_reminders(
 
     current_time = now or datetime.now(UTC)
     interval = timedelta(minutes=cfg.reminder_interval_minutes)
-    active_records = list(
+    active_ids = list(
         (
             await db.scalars(
-                select(WorkRecord).where(WorkRecord.status == WorkRecordStatus.ACTIVE)
+                select(WorkRecord.id).where(WorkRecord.status == WorkRecordStatus.ACTIVE)
             )
         ).all()
     )
+    await db.commit()
 
     sent_count = 0
-    for record in active_records:
+    for record_id in active_ids:
+        # Each record is read again under a lock: it may have been clocked out meanwhile, and
+        # one that is in use right now is left for the next run.
+        record = await db.scalar(
+            select(WorkRecord)
+            .where(WorkRecord.id == record_id, WorkRecord.status == WorkRecordStatus.ACTIVE)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        if record is None:
+            await db.commit()
+            continue
         clock_in_utc = _as_utc(record.clock_in_at)
         if current_time.date() > record.work_date or current_time - clock_in_utc >= timedelta(
             hours=24
@@ -873,11 +1028,12 @@ async def process_due_work_record_reminders(
             await db.commit()
             continue
 
-        dirty = reconcile_activity_checks(record, now=current_time)
+        employee = await db.get(Employee, record.employee_id, populate_existing=True)
+        is_active = employee is not None and employee.is_active
+        reconcile_activity_checks(record, now=current_time, expire_all_pending=not is_active)
         checks = list(record.activity_checks or [])
-        if any(item.get("status") == "pending" for item in checks):
-            if dirty:
-                await db.commit()
+        if not is_active or any(item.get("status") == "pending" for item in checks):
+            await db.commit()
             continue
 
         anchor = (
@@ -894,10 +1050,10 @@ async def process_due_work_record_reminders(
                     send_email=True,
                     note=f"Automated {cfg.reminder_interval_minutes}-minute work activity check",
                 ),
-                sent_by_user_id=record.employee_id,
+                sent_by_user_id=None,
             )
             sent_count += 1
-        elif dirty:
+        else:
             await db.commit()
 
     return sent_count

@@ -24,6 +24,7 @@ from os_oms.schema.dar import (
 from os_oms.services.dar import (
     create_sales_dar,
     create_task_dar,
+    ensure_dar_unlocked,
     load_dar_entry,
     update_dar_entry,
 )
@@ -38,7 +39,7 @@ async def _ensure_reporty_allowed(
 ) -> None:
     if target_reporty_id is None or target_reporty_id == current_user_id:
         return
-    if not await check_permission(acm_db, current_user_id, "oms.dar.list.all"):
+    if not await check_permission(acm_db, current_user_id, "oms.dar.manage.all"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
 
 
@@ -47,12 +48,15 @@ async def _load_authorized_dar(
     acm_db: AsyncSession,
     dar_id: UUID,
     current_user_id: UUID,
+    *,
+    write: bool = False,
 ) -> DarEntry:
-    entry = await load_dar_entry(db, dar_id)
+    entry = await load_dar_entry(db, dar_id, for_update=write)
     if entry is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="DAR entry not found.")
+    permission = "oms.dar.manage.all" if write else "oms.dar.list.all"
     if entry.reporty_id != current_user_id and not await check_permission(
-        acm_db, current_user_id, "oms.dar.list.all"
+        acm_db, current_user_id, permission
     ):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
     return entry
@@ -253,7 +257,7 @@ async def patch_dar_entry(
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> DarEntry:
     """Update a DAR entry."""
-    entry = await _load_authorized_dar(db, acm_db, dar_id, user.id)
+    entry = await _load_authorized_dar(db, acm_db, dar_id, user.id, write=True)
     return await update_dar_entry(db, entry, payload)
 
 
@@ -265,7 +269,8 @@ async def delete_dar_entry(
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Response:
     """Delete a DAR entry."""
-    entry = await _load_authorized_dar(db, acm_db, dar_id, user.id)
+    entry = await _load_authorized_dar(db, acm_db, dar_id, user.id, write=True)
+    ensure_dar_unlocked(entry)
     await db.delete(entry)
     await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

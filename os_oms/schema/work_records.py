@@ -1,32 +1,46 @@
 from datetime import date, datetime
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from os_oms.model.work_record import WorkMode, WorkRecordStatus, WorkVerificationStatus
+from os_oms.utils.limits import LongText
 
 
 class WorkClockInRequest(BaseModel):
     employee_id: UUID | None = None
     title: str | None = Field(default=None, max_length=255)
-    notes: str | None = None
+    notes: LongText | None = None
     dar_entry_id: UUID | None = None
+    tms_task_id: int | None = Field(default=None, ge=1)
     work_mode: WorkMode = WorkMode.ON_SITE
+    # Server time is used, except when a manager corrects another employee's record.
     clock_in_at: datetime | None = None
+    correction_reason: str | None = Field(default=None, min_length=3, max_length=1000)
 
 
 class WorkClockOutRequest(BaseModel):
+    # Server time is used, except when a manager corrects another employee's record.
     clock_out_at: datetime | None = None
+    correction_reason: str | None = Field(default=None, min_length=3, max_length=1000)
     title: str | None = Field(default=None, max_length=255)
-    notes: str | None = None
+    notes: LongText | None = None
     dar_entry_id: UUID | None = None
+    tms_task_id: int | None = Field(default=None, ge=1)
 
 
 class WorkRecordUpdateRequest(BaseModel):
     title: str | None = Field(default=None, max_length=255)
-    notes: str | None = None
+    notes: LongText | None = None
     dar_entry_id: UUID | None = None
+    tms_task_id: int | None = Field(default=None, ge=1)
     work_mode: WorkMode | None = None
+
+    @model_validator(mode="after")
+    def reject_cleared_work_mode(self) -> "WorkRecordUpdateRequest":
+        if "work_mode" in self.model_fields_set and self.work_mode is None:
+            raise ValueError("work_mode cannot be empty.")
+        return self
 
 
 class WorkVerificationLinkRequest(BaseModel):
@@ -82,6 +96,16 @@ class WorkVerificationLinkResponse(BaseModel):
     email_error: str | None = None
 
 
+class WorkVerificationPreviewResponse(BaseModel):
+    """What opening a verification link shows. Nothing is recorded until it is confirmed."""
+
+    verified: bool = False
+    confirmation_required: bool = True
+    work_date: date
+    clock_in_at: datetime
+    expires_at: datetime
+
+
 class WorkVerificationConfirmResponse(BaseModel):
     record_id: UUID
     check_id: str
@@ -102,6 +126,7 @@ class WorkRecordResponse(BaseModel):
     title: str | None = None
     notes: str | None = None
     dar_entry_id: UUID | None = None
+    tms_task_id: int | None = None
 
     clock_in_at: datetime
     clock_out_at: datetime | None = None
@@ -109,6 +134,8 @@ class WorkRecordResponse(BaseModel):
     duration_minutes: int | None = None
     total_minutes: int | None = None
     end_reason: str | None = None
+    time_correction_reason: str | None = None
+    time_corrected_by: UUID | None = None
     elapsed_hours: int
     elapsed_minutes: int
     elapsed_total_minutes: int

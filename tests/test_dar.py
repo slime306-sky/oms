@@ -437,8 +437,8 @@ async def test_cross_user_and_cross_department_authorization() -> None:
 
         # 5. Cannot read Software department or category
         assert client.get(f"/oms/departments/{mkt_dept_id}").status_code == 200
-        assert client.get(f"/oms/departments/{sw_dept_id}").status_code == 403
-        assert client.get(f"/oms/departments/{sw_dept_id}/categories/{sw_cat_id}").status_code == 403
+        assert client.get(f"/oms/departments/{sw_dept_id}").status_code == 404
+        assert client.get(f"/oms/departments/{sw_dept_id}/categories/{sw_cat_id}").status_code == 404
 
         # 6. Can read own employee profile, but cannot read/update Software employee or family members
         assert client.get(f"/oms/employees/{marketing_uid}").status_code == 200

@@ -1,9 +1,7 @@
-import mimetypes
-import re
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from fastapi import HTTPException, UploadFile, status
 from sqlalchemy import select
@@ -21,21 +19,23 @@ from os_oms.schema.expenses import (
     ExpenseReviewRequest,
     ExpenseUpdate,
 )
-
-_SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,15}$")
-_ALLOWED_CONTENT_TYPE_PREFIXES = ("image/", "application/pdf")
-_CHUNK_SIZE = 64 * 1024
+from os_oms.utils.uploads import discard_uploads, store_uploads
 
 
 def _storage_root() -> Path:
     return Path(settings.expense_attachment_storage_dir).resolve()
 
 
-def _safe_extension(filename: str) -> str:
-    ext = Path(filename).suffix.lower()
-    if ext and _SAFE_EXT_RE.match(ext):
-        return ext
-    return ""
+def _resolve_attachment_path(attachment: ExpenseAttachment) -> Path | None:
+    root = _storage_root()
+    path = (root / attachment.storage_path).resolve()
+    return path if path.is_relative_to(root) else None
+
+
+def _record_change(expense: Expense, user_id: UUID) -> None:
+    """Note who changed the expense and make any review of the earlier version invalid."""
+    expense.updated_by = user_id
+    expense.version += 1
 
 
 def _compute_totals(expense: Expense) -> None:
@@ -128,13 +128,18 @@ async def _load_dar_for_autofill(
 async def load_expense_with_attachments(
     db: AsyncSession,
     expense_id: UUID,
+    *,
+    for_update: bool = False,
 ) -> Expense | None:
-    result = await db.execute(
+    query = (
         select(Expense)
         .options(selectinload(Expense.attachments))
         .where(Expense.id == expense_id)
+        .execution_options(populate_existing=True)
     )
-    return result.scalar_one_or_none()
+    if for_update:
+        query = query.with_for_update()
+    return (await db.execute(query)).scalar_one_or_none()
 
 
 async def create_expense(
@@ -226,6 +231,9 @@ async def create_expense(
         da_amount=payload.da_amount,
         advance_amount=payload.advance_amount,
         status=ExpenseStatus.PENDING,
+        created_by=current_user_id,
+        updated_by=current_user_id,
+        version=1,
     )
     _compute_totals(expense)
     db.add(expense)
@@ -241,6 +249,7 @@ async def update_expense(
     expense: Expense,
     payload: ExpenseUpdate,
     *,
+    current_user_id: UUID,
     can_manage_all: bool,
 ) -> Expense:
     if expense.status != ExpenseStatus.PENDING:
@@ -268,6 +277,7 @@ async def update_expense(
         setattr(expense, field, value)
 
     _compute_totals(expense)
+    _record_change(expense, current_user_id)
     await db.commit()
 
     loaded = await load_expense_with_attachments(db, expense.id)
@@ -282,14 +292,13 @@ async def delete_expense(db: AsyncSession, expense: Expense) -> None:
             detail="Only pending expenses can be deleted.",
         )
 
-    root = _storage_root()
-    for attachment in list(expense.attachments):
-        file_path = (root / attachment.storage_path).resolve()
-        if str(file_path).startswith(str(root)) and file_path.is_file():
-            file_path.unlink(missing_ok=True)
-
+    paths = [
+        path for item in expense.attachments if (path := _resolve_attachment_path(item)) is not None
+    ]
+    directory = _storage_root() / str(expense.id)
     await db.delete(expense)
     await db.commit()
+    discard_uploads(directory, paths)
 
 
 async def review_expense(
@@ -306,16 +315,31 @@ async def review_expense(
             detail=f"Expense is already {expense.status.value}.",
         )
 
+    if payload.version != expense.version:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This expense changed after you opened it. Review the current version.",
+        )
+
     if reviewer_id == expense.reporty_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You cannot approve or reject your own expense.",
         )
+    if reviewer_id in (expense.created_by, expense.updated_by):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You cannot approve or reject an expense that you entered or edited.",
+        )
 
     reviewer_level = await get_user_role_level(acm_db, reviewer_id)
-    submitter_level = await get_user_role_level(acm_db, expense.reporty_id)
+    # Both the employee who is paid and the person who entered the claim count as submitters.
+    submitter_levels = [
+        await get_user_role_level(acm_db, submitter_id)
+        for submitter_id in {expense.reporty_id, expense.created_by} - {None}
+    ]
 
-    if reviewer_level <= submitter_level:
+    if reviewer_level <= max(submitter_levels):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
@@ -351,82 +375,43 @@ async def upload_expense_attachments(
             status_code=status.HTTP_409_CONFLICT,
             detail="Attachments can only be added to pending expenses.",
         )
-    if not files:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="At least one file is required.",
-        )
 
     root = _storage_root()
-    expense_dir = root / str(expense.id)
-    expense_dir.mkdir(parents=True, exist_ok=True)
-
-    max_bytes = settings.expense_attachment_max_file_size_bytes
-    created: list[ExpenseAttachment] = []
-
-    for upload in files:
-        original_name = Path(upload.filename or "receipt").name
-        content_type = (
-            upload.content_type
-            or mimetypes.guess_type(original_name)[0]
-            or "application/octet-stream"
-        )
-        if not any(content_type.lower().startswith(p) for p in _ALLOWED_CONTENT_TYPE_PREFIXES):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Only image and PDF attachments are allowed.",
+    uploads = await store_uploads(
+        files,
+        storage_root=root,
+        record_id=expense.id,
+        existing_count=len(expense.attachments),
+        max_file_bytes=settings.expense_attachment_max_file_size_bytes,
+        allow_documents=False,
+        fallback_name="receipt",
+    )
+    try:
+        created = [
+            ExpenseAttachment(
+                expense_id=expense.id,
+                file_name=upload.original_filename,
+                content_type=upload.content_type,
+                file_size=upload.file_size,
+                storage_path=f"{expense.id}/{upload.stored_filename}",
+                uploaded_by=uploaded_by,
             )
-
-        ext = _safe_extension(original_name)
-        stored_name = f"{uuid4().hex}{ext}"
-        target_path = expense_dir / stored_name
-
-        total_size = 0
-        try:
-            with target_path.open("wb") as out:
-                while True:
-                    chunk = await upload.read(_CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    total_size += len(chunk)
-                    if total_size > max_bytes:
-                        raise HTTPException(
-                            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                            detail=f"File '{original_name}' exceeds maximum size of {max_bytes} bytes.",
-                        )
-                    out.write(chunk)
-        except Exception:
-            target_path.unlink(missing_ok=True)
-            raise
-
-        if total_size == 0:
-            target_path.unlink(missing_ok=True)
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"File '{original_name}' is empty.",
-            )
-
-        attachment = ExpenseAttachment(
-            expense_id=expense.id,
-            file_name=original_name,
-            content_type=content_type,
-            file_size=total_size,
-            storage_path=f"{expense.id}/{stored_name}",
-            uploaded_by=uploaded_by,
-        )
-        db.add(attachment)
-        created.append(attachment)
-
-    await db.commit()
+            for upload in uploads
+        ]
+        db.add_all(created)
+        _record_change(expense, uploaded_by)
+        await db.commit()
+    except BaseException:
+        discard_uploads(root / str(expense.id), uploads)
+        raise
     for item in created:
         await db.refresh(item)
     return created
 
 
 def resolve_expense_attachment_file(attachment: ExpenseAttachment) -> Path:
-    root = _storage_root()
-    file_path = (root / attachment.storage_path).resolve()
-    if not str(file_path).startswith(str(root)) or not file_path.is_file():
+    file_path = _resolve_attachment_path(attachment)
+    if file_path is None or not file_path.is_file():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Attachment file not found on disk.",
@@ -438,6 +423,8 @@ async def delete_expense_attachment(
     db: AsyncSession,
     expense: Expense,
     attachment_id: UUID,
+    *,
+    current_user_id: UUID,
 ) -> None:
     if expense.status != ExpenseStatus.PENDING:
         raise HTTPException(
@@ -455,10 +442,9 @@ async def delete_expense_attachment(
             detail="Attachment not found.",
         )
 
-    root = _storage_root()
-    file_path = (root / attachment.storage_path).resolve()
-    if str(file_path).startswith(str(root)) and file_path.is_file():
-        file_path.unlink(missing_ok=True)
-
+    file_path = _resolve_attachment_path(attachment)
     await db.delete(attachment)
+    _record_change(expense, current_user_id)
     await db.commit()
+    if file_path is not None:
+        file_path.unlink(missing_ok=True)

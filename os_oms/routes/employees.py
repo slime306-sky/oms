@@ -10,6 +10,7 @@ from sqlalchemy.orm import selectinload
 from os_acm.core.database import get_db as get_acm_db
 from os_acm.integration import require_permission
 from os_acm.services.access import check_permission, get_current_user
+from os_acm.services.roles import ensure_can_change_account_status
 from os_oms.core.database import get_db
 from os_oms.model.department import Department
 from os_oms.model.employee import Employee
@@ -27,19 +28,64 @@ from os_oms.services.employees import (
     create_employee_with_auth,
     sync_employee_active_with_auth,
 )
+from os_oms.services.work_records import cancel_pending_checks
 
 router = APIRouter(prefix="/oms/employees", tags=["oms-employees"])
+
+
+# Everything else on an employee record is maintained by HR (oms.employee.manage.all).
+SELF_EDITABLE_FIELDS = {
+    "contact_no",
+    "alt_contact_no",
+    "current_address",
+    "permanent_address",
+    "qualifications",
+    "skills",
+}
 
 
 async def _ensure_employee_access(
     acm_db: AsyncSession,
     current_user_id: UUID,
     target_user_id: UUID,
+    *,
+    write: bool = False,
 ) -> None:
     if target_user_id == current_user_id:
         return
-    if not await check_permission(acm_db, current_user_id, "oms.employee.list"):
+    permission = "oms.employee.manage.all" if write else "oms.employee.list"
+    if not await check_permission(acm_db, current_user_id, permission):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
+
+
+async def _ensure_can_change_login(
+    acm_db: AsyncSession, current_user_id: UUID, target_user_id: UUID
+) -> None:
+    """Disabling or restoring a login needs its own permission and enough seniority."""
+    if not await check_permission(acm_db, current_user_id, "oms.employee.delete"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not allowed to activate or deactivate employees.",
+        )
+    try:
+        await ensure_can_change_account_status(acm_db, current_user_id, target_user_id)
+    except PermissionError as error:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(error)) from error
+
+
+async def _save_with_login_status(
+    db: AsyncSession, user_id: UUID, *, is_active: bool, previous: bool
+) -> None:
+    """Commit the employee record and its login together, or leave both as they were."""
+    if not is_active:
+        await cancel_pending_checks(db, user_id)
+    await db.flush()
+    await sync_employee_active_with_auth(user_id, is_active)
+    try:
+        await db.commit()
+    except Exception:
+        await sync_employee_active_with_auth(user_id, previous)
+        raise
 
 
 def _to_employee_detail(employee: Employee) -> EmployeeDetailResponse:
@@ -66,7 +112,6 @@ def _to_employee_detail(employee: Employee) -> EmployeeDetailResponse:
         date_of_joining=employee.date_of_joining,
         date_of_leaving=employee.date_of_leaving,
         is_active=employee.is_active,
-        is_tms_user=employee.is_tms_user,
         department_ids=[dept.id for dept in employee.departments],
         family_members=[
             FamilyMemberResponse.model_validate(member) for member in employee.family_members
@@ -77,11 +122,11 @@ def _to_employee_detail(employee: Employee) -> EmployeeDetailResponse:
 @router.post("", response_model=EmployeeCreateResponse, status_code=status.HTTP_201_CREATED)
 async def create_employee(
     payload: EmployeeCreateRequest,
-    _user=Depends(require_permission("oms.employee.create", current_user=get_current_user)),
+    user=Depends(require_permission("oms.employee.create", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
 ) -> EmployeeCreateResponse:
-    """Create an Auth user, an OMS Employee record, and optionally assign an ACM role."""
-    return await create_employee_with_auth(db, payload)
+    """Create an Auth user, an OMS Employee record, and an ACM role the caller may grant."""
+    return await create_employee_with_auth(db, payload, actor_user_id=user.id)
 
 
 @router.get("")
@@ -161,18 +206,31 @@ async def update_employee(
     db: AsyncSession = Depends(get_db),
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> EmployeeDetailResponse:
-    """Update an OMS employee."""
-    await _ensure_employee_access(acm_db, user.id, user_id)
+    """Update an OMS employee. Without oms.employee.manage.all, only own contact details."""
+    await _ensure_employee_access(acm_db, user.id, user_id, write=True)
+    updates = payload.model_dump(exclude_unset=True)
+    protected = sorted(set(updates) - SELF_EDITABLE_FIELDS)
+    if protected and not await check_permission(acm_db, user.id, "oms.employee.manage.all"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"These fields can only be changed by HR: {', '.join(protected)}.",
+        )
+
     result = await db.execute(
         select(Employee)
         .options(selectinload(Employee.departments), selectinload(Employee.family_members))
         .where(Employee.user_id == user_id)
+        .with_for_update()
     )
     employee = result.scalar_one_or_none()
     if employee is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
 
-    updates = payload.model_dump(exclude_unset=True)
+    prev_is_active = employee.is_active
+    login_changes = updates.get("is_active", prev_is_active) != prev_is_active
+    if login_changes:
+        await _ensure_can_change_login(acm_db, user.id, user_id)
+
     department_ids = updates.pop("department_ids", None)
     if department_ids is not None:
         dept_result = await db.execute(select(Department).where(Department.id.in_(department_ids)))
@@ -186,15 +244,16 @@ async def update_employee(
             )
         employee.departments = departments
 
-    prev_is_active = employee.is_active
     for field, value in updates.items():
         setattr(employee, field, value)
 
     try:
-        await db.flush()
-        if "is_active" in updates and employee.is_active != prev_is_active:
-            await sync_employee_active_with_auth(user_id, employee.is_active)
-        await db.commit()
+        if login_changes:
+            await _save_with_login_status(
+                db, user_id, is_active=employee.is_active, previous=prev_is_active
+            )
+        else:
+            await db.commit()
     except IntegrityError as error:
         await db.rollback()
         raise HTTPException(
@@ -221,19 +280,19 @@ async def delete_employee(
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Response:
     """Soft-delete an OMS employee and deactivate their Auth account."""
-    await _ensure_employee_access(acm_db, user.id, user_id)
-    employee = await db.get(Employee, user_id)
+    await _ensure_employee_access(acm_db, user.id, user_id, write=True)
+    await _ensure_can_change_login(acm_db, user.id, user_id)
+    employee = await db.get(Employee, user_id, with_for_update=True)
     if employee is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
 
+    prev_is_active = employee.is_active
     employee.is_active = False
     if employee.date_of_leaving is None:
         employee.date_of_leaving = date.today()
 
     try:
-        await db.flush()
-        await sync_employee_active_with_auth(user_id, False)
-        await db.commit()
+        await _save_with_login_status(db, user_id, is_active=False, previous=prev_is_active)
     except Exception:
         await db.rollback()
         raise
@@ -253,7 +312,7 @@ async def create_family_member(
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> FamilyMember:
     """Add a family member to an OMS employee."""
-    await _ensure_employee_access(acm_db, user.id, user_id)
+    await _ensure_employee_access(acm_db, user.id, user_id, write=True)
     employee = await db.get(Employee, user_id)
     if employee is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
@@ -304,7 +363,7 @@ async def update_family_member(
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> FamilyMember:
     """Update a family member belonging to an OMS employee."""
-    await _ensure_employee_access(acm_db, user.id, user_id)
+    await _ensure_employee_access(acm_db, user.id, user_id, write=True)
     result = await db.execute(
         select(FamilyMember).where(
             FamilyMember.id == member_id,
@@ -337,7 +396,7 @@ async def delete_family_member(
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Response:
     """Delete a family member belonging to an OMS employee."""
-    await _ensure_employee_access(acm_db, user.id, user_id)
+    await _ensure_employee_access(acm_db, user.id, user_id, write=True)
     result = await db.execute(
         select(FamilyMember).where(
             FamilyMember.id == member_id,

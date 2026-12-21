@@ -9,6 +9,7 @@ from os_oms.model.field_query import (
     FieldQueryStatus,
     LookupOptionGroup,
 )
+from os_oms.utils.limits import LongText
 
 
 def _require_non_empty(value: str, field_name: str) -> str:
@@ -22,7 +23,7 @@ class TransportationDetails(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     mode: str = Field(..., min_length=1, max_length=255)
-    issue: str = Field(..., min_length=1)
+    issue: LongText = Field(..., min_length=1)
 
     @field_validator("mode")
     @classmethod
@@ -38,7 +39,7 @@ class TransportationDetails(BaseModel):
 class GeneralDetails(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    issue: str = Field(..., min_length=1)
+    issue: LongText = Field(..., min_length=1)
 
     @field_validator("issue")
     @classmethod
@@ -50,7 +51,7 @@ class ExpenseDetails(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: str = Field(..., min_length=1, max_length=255)
-    exact_reason: str = Field(..., min_length=1)
+    exact_reason: LongText = Field(..., min_length=1)
 
     @field_validator("type")
     @classmethod
@@ -67,8 +68,8 @@ class EquipmentDetails(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     equipment_name: str = Field(..., min_length=1, max_length=255)
-    issue_in_equipment: str = Field(..., min_length=1)
-    note: str | None = None
+    issue_in_equipment: LongText = Field(..., min_length=1)
+    note: LongText | None = None
 
     @field_validator("equipment_name")
     @classmethod
@@ -112,14 +113,14 @@ class FieldQueryCreate(BaseModel):
 class FieldQueryUpdate(BaseModel):
     assigned_to: UUID | None = None
     status: FieldQueryStatus | None = None
-    comment: str | None = None
-    resolution_note: str | None = None
+    comment: LongText | None = None
+    resolution_note: LongText | None = None
 
 
 class ExpenseDecisionRequest(BaseModel):
     decision: Literal["approve", "reject"]
-    rejection_reason: str | None = None
-    comment: str | None = None
+    rejection_reason: LongText | None = None
+    comment: LongText | None = None
 
     @model_validator(mode="after")
     def validate_decision(self) -> "ExpenseDecisionRequest":

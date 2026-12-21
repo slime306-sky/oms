@@ -4,7 +4,7 @@ subject: Confirm you are actively working
 
 # Hi {{ employee_name }},
 
-Please confirm that you are currently active on your work session by opening the verification link below:
+Please confirm that you are currently active on your work session by opening the link below and pressing the confirmation button:
 
 [Verify Active Work Session]({{ verification_url }})
 

@@ -31,7 +31,12 @@ async def _ensure_department_access(
     user_id: UUID,
     *,
     all_permission: str,
+    detail: str,
 ) -> None:
+    """Require membership or the given company-wide permission.
+
+    The refusal is the same 404 a missing record gets, so it does not reveal what exists.
+    """
     if await check_permission(acm_db, user_id, all_permission):
         return
     membership = await db.scalar(
@@ -41,7 +46,7 @@ async def _ensure_department_access(
         )
     )
     if membership is None:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
 
 
 @router.post("", response_model=DepartmentResponse, status_code=status.HTTP_201_CREATED)
@@ -113,10 +118,19 @@ async def list_departments(
 async def create_department_category(
     department_id: int,
     payload: CategoryCreate,
-    _user=Depends(require_permission("oms.category.create", current_user=get_current_user)),
+    user=Depends(require_permission("oms.category.create", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Category:
     """Add a category to an existing department."""
+    await _ensure_department_access(
+        db,
+        acm_db,
+        department_id,
+        user.id,
+        all_permission="oms.category.manage.all",
+        detail="Department not found.",
+    )
     department = await db.get(Department, department_id)
     if department is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Department not found.")
@@ -157,11 +171,14 @@ async def list_department_categories(
     if department is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Department not found.")
 
-    can_list_all = False
     await _ensure_department_access(
-        db, acm_db, department_id, user.id, all_permission="oms.category.list.all"
+        db,
+        acm_db,
+        department_id,
+        user.id,
+        all_permission="oms.category.list.all",
+        detail="Department not found.",
     )
-    _ = can_list_all
 
     result = await db.execute(select(Category).where(Category.department_id == department_id))
     return list(result.scalars().all())
@@ -184,7 +201,12 @@ async def read_department(
     if department is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Department not found.")
     await _ensure_department_access(
-        db, acm_db, department_id, user.id, all_permission="oms.department.list.all"
+        db,
+        acm_db,
+        department_id,
+        user.id,
+        all_permission="oms.department.list.all",
+        detail="Department not found.",
     )
     return department
 
@@ -193,10 +215,19 @@ async def read_department(
 async def update_department(
     department_id: int,
     payload: DepartmentUpdate,
-    _user=Depends(require_permission("oms.department.update", current_user=get_current_user)),
+    user=Depends(require_permission("oms.department.update", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Department:
     """Update a department."""
+    await _ensure_department_access(
+        db,
+        acm_db,
+        department_id,
+        user.id,
+        all_permission="oms.department.manage.all",
+        detail="Department not found.",
+    )
     result = await db.execute(
         select(Department)
         .options(selectinload(Department.categories))
@@ -229,10 +260,19 @@ async def update_department(
 @router.delete("/{department_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_department(
     department_id: int,
-    _user=Depends(require_permission("oms.department.delete", current_user=get_current_user)),
+    user=Depends(require_permission("oms.department.delete", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Response:
     """Delete a department (and cascade its categories)."""
+    await _ensure_department_access(
+        db,
+        acm_db,
+        department_id,
+        user.id,
+        all_permission="oms.department.manage.all",
+        detail="Department not found.",
+    )
     department = await db.get(Department, department_id)
     if department is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Department not found.")
@@ -263,7 +303,12 @@ async def read_department_category(
     if category is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found.")
     await _ensure_department_access(
-        db, acm_db, department_id, user.id, all_permission="oms.category.list.all"
+        db,
+        acm_db,
+        department_id,
+        user.id,
+        all_permission="oms.category.list.all",
+        detail="Category not found.",
     )
     return category
 
@@ -276,10 +321,19 @@ async def update_department_category(
     department_id: int,
     category_id: int,
     payload: CategoryUpdate,
-    _user=Depends(require_permission("oms.category.update", current_user=get_current_user)),
+    user=Depends(require_permission("oms.category.update", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Category:
     """Update a category belonging to a department."""
+    await _ensure_department_access(
+        db,
+        acm_db,
+        department_id,
+        user.id,
+        all_permission="oms.category.manage.all",
+        detail="Category not found.",
+    )
     result = await db.execute(
         select(Category).where(
             Category.id == category_id,
@@ -312,10 +366,19 @@ async def update_department_category(
 async def delete_department_category(
     department_id: int,
     category_id: int,
-    _user=Depends(require_permission("oms.category.delete", current_user=get_current_user)),
+    user=Depends(require_permission("oms.category.delete", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Response:
     """Delete a category belonging to a department."""
+    await _ensure_department_access(
+        db,
+        acm_db,
+        department_id,
+        user.id,
+        all_permission="oms.category.manage.all",
+        detail="Category not found.",
+    )
     result = await db.execute(
         select(Category).where(
             Category.id == category_id,

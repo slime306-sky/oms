@@ -10,10 +10,54 @@ Order Management System (`os-oms`) HTTP API contract.
 - **Authorization**: RBAC permissions enforced via `os-acm` (`require_permission`).
 - **Common Error Responses**:
   - `401 Unauthorized`: Missing, invalid, expired, inactive, or unverified Auth token/identity.
-  - `403 Forbidden`: Authenticated user lacks the required ACM permission (or department membership for scoped `.list` routes).
-  - `404 Not Found`: Target resource (`employee`, `department`, `category`, `family_member`) does not exist.
+  - `403 Forbidden`: Authenticated user lacks the required ACM permission.
+  - `404 Not Found`: Target resource (`employee`, `department`, `category`, `family_member`) does not exist. Departments and categories outside the user's scope give the same reply.
   - `409 Conflict`: Unique constraint violation (duplicate `employee_id`, `department.name`, or `(department_id, category.name)`).
+  - `413 Content Too Large`: JSON body over 1 MB, or an upload over its size limit.
   - `422 Unprocessable Entity`: Request validation error.
+
+### Viewing and changing other people's records
+
+`*.list` and `*.list.all` permissions only allow viewing. Creating, changing, or deleting a record that belongs to someone else needs the action's own permission **and** the matching one below:
+
+| Records | Permission |
+| --- | --- |
+| Employees and family members | `oms.employee.manage.all` |
+| Departments the user does not belong to | `oms.department.manage.all` |
+| Categories of those departments | `oms.category.manage.all` |
+| DAR entries | `oms.dar.manage.all` |
+| Work records | `oms.work_record.manage.all` |
+| Expenses | `oms.expense.manage.all` |
+| Field queries | `oms.field_query.manage.all` |
+
+### Employees
+
+- `POST /oms/employees`: the caller must be allowed to grant `role_id` in ACM (its permissions and level may not exceed their own). Otherwise `403`, and no account is created. With `is_active: false` the login is created disabled and no face enrollment link is sent.
+- `PATCH /oms/employees/{user_id}`: without `oms.employee.manage.all`, users can change only their own `contact_no`, `alt_contact_no`, `current_address`, `permanent_address`, `qualifications`, and `skills`.
+- Changing `is_active`, and `DELETE /oms/employees/{user_id}`, also need `oms.employee.delete` and enough seniority over the target account. Nobody can change their own status.
+
+### Expenses
+
+- `ExpenseResponse` includes `version`, `created_by`, and `updated_by`. Every edit and every added or removed attachment raises `version`.
+- `POST /oms/expenses/{expense_id}/review` **requires** `version`, the version the reviewer saw: `{"decision": "approved", "version": 3, "comment": "OK"}`. If the expense has changed since, the reply is `409`; load it again and review it again.
+- A reviewer cannot be the employee who is paid, the person who entered the claim, or its last editor, and needs a higher role level than the first two.
+- Amounts are limited to 10,000,000 with two decimals, and kilometres to 100,000.
+
+### Field queries
+
+- The submitter can only comment. The assignee and users with `oms.field_query.manage.all` can change the status; only the latter can assign.
+- `POST /oms/field-queries/{query_id}/expense-decision` cannot be used on one's own request or on one from someone with a higher role level.
+- `GET /oms/field-queries` accepts `limit` (default and maximum 200) and `offset`.
+
+### DAR entries
+
+- A task DAR with `lock_in_recorder: true` can be neither changed nor deleted (`409`).
+
+### Files
+
+- The server decides the file type from the contents. Expense receipts accept images (JPEG, PNG, GIF, WebP, HEIC) and PDF; work proofs also accept Word, Excel, PowerPoint, `.txt`, and `.csv`. Anything else is refused with `400`.
+- One request can hold up to 10 files and 50 MB in total, and one record up to 50 files. If one file is refused, none are saved.
+- Files are always sent as downloads, not displayed in the browser.
 
 ---
 
@@ -44,12 +88,12 @@ Order Management System (`os-oms`) HTTP API contract.
 | `DELETE` | `/oms/departments/{department_id}/categories/{category_id}` | `oms.category.delete` | `204` | Delete a category in a department |
 | `POST` | `/oms/work-records/clock-in` | `oms.work_record.create` | `201` | Clock in to start a work recorder session |
 | `GET` | `/oms/work-records/active` | `oms.work_record.list` **or** `oms.work_record.list.all` | `200` | Get current active work session (or `null`) |
-| `GET` | `/oms/work-records` | `oms.work_record.list` **or** `oms.work_record.list.all` | `200` | List work records with filters |
+| `GET` | `/oms/work-records` | `oms.work_record.list` **or** `oms.work_record.list.all` | `200` | List work records with filters, `limit` (default and maximum 200), and `offset` |
 | `GET` | `/oms/work-records/{record_id}` | `oms.work_record.read` | `200` | Read a single work record with activity checks and proof metadata |
 | `PATCH` | `/oms/work-records/{record_id}` | `oms.work_record.update` | `200` | Update title, notes, or linked DAR entry |
 | `POST` | `/oms/work-records/{record_id}/clock-out` | `oms.work_record.update` | `200` | Clock out and persist hours & minutes worked |
 | `POST` | `/oms/work-records/{record_id}/verification-link` | `oms.work_record.verify.send` | `201` | Generate (and optionally email via Kathayati) an active-working check link |
-| `GET` | `/oms/work-records/verify/{token}` | None (token-verified) | `200` | Confirm active working by opening the verification link |
+| `GET` | `/oms/work-records/verify/{token}` | None (token-verified) | `200` | Show what the verification link is for; records nothing |
 | `POST` | `/oms/work-records/verify/{token}` | None (token-verified) | `200` | Confirm active working with an optional note |
 | `POST` | `/oms/work-records/{record_id}/proofs` | `oms.work_record.update` | `201` | Upload one or more proof files/photos to server storage |
 | `GET` | `/oms/work-records/{record_id}/proofs/{proof_id}` | `oms.work_record.read` | `200` | Download/view an uploaded proof file |
@@ -491,7 +535,7 @@ Deletes the department and cascades its `categories` and `employee_departments` 
 
 - **Permission**: `oms.category.list` **or** `oms.category.list.all` (`ANY`)
   - With `oms.category.list.all`: returns categories for any department.
-  - With only `oms.category.list`: requires the authenticated user to belong to `department_id` in `employee_departments` (otherwise returns `403 Forbidden`).
+  - With only `oms.category.list`: requires the authenticated user to belong to `department_id` in `employee_departments` (otherwise returns `404 Not Found`).
 - **Path Parameter**: `department_id` (`int`)
 - **Response (`200 OK`)**: `list[CategoryResponse]`
 
@@ -537,7 +581,7 @@ All work session data—clock-in/out timestamps, hours & minutes worked, active-
 
 ### `POST /oms/work-records/clock-in`
 
-- **Permission**: `oms.work_record.create` (passing another employee's `employee_id` also requires `oms.work_record.list.all`)
+- **Permission**: `oms.work_record.create` (passing another employee's `employee_id` also requires `oms.work_record.manage.all`)
 - **Request Payload (`WorkClockInRequest`, all fields optional)**:
 
 ```json
@@ -548,12 +592,15 @@ All work session data—clock-in/out timestamps, hours & minutes worked, active-
 }
 ```
 
+- **Times**: the server's clock is used, and a `clock_in_at` sent for one's own record is ignored. When entering a record for another employee, a manager may send `clock_in_at` (not in the future) together with `correction_reason`. The reason is kept in `time_correction_reason`.
 - **Response (`201 Created`)**: `WorkRecordResponse`
-- **Errors**: `403`, `404` (employee or DAR entry not found), `409` (employee already has an active session).
+- **Errors**: `403` (including an inactive employee or another employee's DAR entry), `404` (employee or DAR entry not found), `409` (employee already has an active session), `422` (correction without a reason or in the future).
 
 ### `POST /oms/work-records/{record_id}/clock-out`
 
-- **Permission**: `oms.work_record.update` (own record, or any record with `oms.work_record.list.all`)
+- **Permission**: `oms.work_record.update` (own record, or any record with `oms.work_record.manage.all`)
+- **Times**: as for clock-in, using `clock_out_at` and `correction_reason`.
+- A completed record is frozen: its details and proofs can no longer be changed (`409`), and only another user with `oms.work_record.manage.all` can delete it.
 - **Request Payload (`WorkClockOutRequest`, optional)**:
 
 ```json
@@ -580,28 +627,31 @@ All work session data—clock-in/out timestamps, hours & minutes worked, active-
 ```
 
 - **Response (`201 Created`)**: `WorkVerificationLinkResponse` containing `check_id`, `token`, `verification_url`, `sent_at`, `expires_at`, `email_sent`, `recipient_email`, and `email_error`.
-- **Errors**: `404` (record not found), `409` (record already completed).
+- `recipient_email`, when given, must be the login email of an active employee. Without it the link goes to the record's own employee.
+- **Errors**: `400` (recipient is not an active employee), `403` (requesting a link for one's own work), `404` (record not found), `409` (record already completed, or the employee is inactive).
 
 ### `GET` / `POST /oms/work-records/verify/{token}`
 
 - **Auth**: Public single-use expiring token link
+- **`GET`** records nothing, because email scanners open links automatically. It returns `WorkVerificationPreviewResponse` (`confirmation_required: true`), or a page with a confirmation button when the client accepts `text/html`.
+- **`POST`** confirms that the employee is working.
 - **Optional `POST` Payload (`WorkVerificationConfirmRequest`)**: `{"note": "At desk working on task"}`
-- **Response (`200 OK`)**: `WorkVerificationConfirmResponse`
+- **`POST` response (`200 OK`)**: `WorkVerificationConfirmResponse`
 - **Errors**: `404` (invalid/used token), `409` (session already clocked out), `410` (link expired — check is marked `expired` / `missed`).
 
 ### `POST /oms/work-records/{record_id}/proofs`
 
-- **Permission**: `oms.work_record.update` (own record, or any record with `oms.work_record.list.all`)
+- **Permission**: `oms.work_record.update` (own record, or any record with `oms.work_record.manage.all`)
 - **Content-Type**: `multipart/form-data` (`files`: one or more files/photos, optional `caption` form field)
 - **Response (`201 Created`)**: Updated `WorkRecordResponse` including `proof_attachments` metadata (`id`, `original_filename`, `stored_filename`, `content_type`, `file_size`, `sha256`, `file_category`, `caption`, `uploaded_by`, `uploaded_at`, `download_url`).
-- **Errors**: `400` (empty file), `403`, `404`, `413` (exceeds `OMS_WORK_PROOF_MAX_FILE_SIZE_BYTES`).
+- **Errors**: `400` (empty file, file type not allowed, or too many files), `403`, `404`, `409` (record completed or full), `413` (exceeds `OMS_WORK_PROOF_MAX_FILE_SIZE_BYTES` or the total size limit).
 
 ### `GET /oms/work-records/{record_id}/proofs/{proof_id}`
 
 - **Permission**: `oms.work_record.read` (own record, or any record with `oms.work_record.list.all`)
-- **Response (`200 OK`)**: Binary file download with original content type and filename.
+- **Response (`200 OK`)**: Binary file download with the detected content type and original filename.
 
 ### `DELETE /oms/work-records/{record_id}/proofs/{proof_id}`
 
-- **Permission**: `oms.work_record.update` (own record, or any record with `oms.work_record.list.all`)
+- **Permission**: `oms.work_record.update` (own record, or any record with `oms.work_record.manage.all`)
 - **Response (`200 OK`)**: Updated `WorkRecordResponse`.

@@ -72,7 +72,6 @@ class Employee(Base):
 
     # Status
     is_active = Column(Boolean, default=True, nullable=False)
-    is_tms_user = Column(Boolean, default=False, nullable=False)
 
     # Relationships within OMS
     family_members = relationship(

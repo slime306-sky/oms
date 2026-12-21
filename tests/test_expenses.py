@@ -312,7 +312,7 @@ async def test_expense_approval_hierarchy_flow(tmp_path: Path):
             env["current_user"]["id"] = env["peer_approver_id"]
             peer_rev = await client.post(
                 f"/oms/expenses/{expense_id}/review",
-                json={"decision": "approved", "comment": "Looks good"},
+                json={"decision": "approved", "comment": "Looks good", "version": 1},
             )
             assert peer_rev.status_code == 403
 
@@ -320,7 +320,7 @@ async def test_expense_approval_hierarchy_flow(tmp_path: Path):
             env["current_user"]["id"] = env["manager_id"]
             mgr_rev = await client.post(
                 f"/oms/expenses/{expense_id}/review",
-                json={"decision": "approved", "comment": "Approved for payout"},
+                json={"decision": "approved", "comment": "Approved for payout", "version": 1},
             )
             assert mgr_rev.status_code == 200, mgr_rev.text
             reviewed = mgr_rev.json()
@@ -337,7 +337,7 @@ async def test_expense_approval_hierarchy_flow(tmp_path: Path):
             own_id = own_res.json()["id"]
             self_rev = await client.post(
                 f"/oms/expenses/{own_id}/review",
-                json={"decision": "approved"},
+                json={"decision": "approved", "version": 1},
             )
             assert self_rev.status_code == 403
 

@@ -12,10 +12,8 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
-logger = logging.getLogger(__name__)
-
 from os_acm.core.database import SessionFactory as ACMSessionFactory
-from os_acm.services.roles import assign_role
+from os_acm.services.roles import assign_role, ensure_can_grant_role
 from os_auth.core.database import SessionLocal as AuthSessionLocal
 from os_auth.models.users import User as AuthUser
 from os_auth.services.auth_services import AuthError, AuthService, Identity
@@ -25,6 +23,8 @@ from os_oms.model.employee import Employee
 from os_oms.model.family_member import FamilyMember
 from os_oms.schema.employees import EmployeeCreateRequest, EmployeeCreateResponse
 from os_oms.services.attendance import issue_face_enrollment_link
+
+logger = logging.getLogger(__name__)
 
 
 def _generate_random_password(length: int = 12) -> str:
@@ -75,12 +75,20 @@ def _register_auth_user(
     password: str,
     *,
     send_verification_otp: bool = True,
+    is_active: bool = True,
 ) -> Identity:
     service = AuthService()
     with AuthSessionLocal() as auth_db:
         identity = service.register_user(auth_db, email, username, password)
-        if send_verification_otp:
-            issue_email_otp(auth_db, identity.user_id)
+        try:
+            if send_verification_otp:
+                issue_email_otp(auth_db, identity.user_id)
+            if not is_active:
+                service.deactivate_user(auth_db, identity.user_id)
+        except Exception:
+            auth_db.rollback()
+            service.delete_user(auth_db, identity.user_id)
+            raise
         return identity
 
 
@@ -113,6 +121,22 @@ async def sync_employee_active_with_auth(user_id: UUID, is_active: bool) -> None
     await run_in_threadpool(_set_auth_user_active, user_id, is_active)
 
 
+async def _ensure_role_can_be_granted(actor_user_id: UUID, role_id: UUID) -> None:
+    """Refuse a role the creator may not hand out, before any account exists."""
+    async with ACMSessionFactory() as acm_db:
+        try:
+            await ensure_can_grant_role(acm_db, actor_user_id, role_id)
+        except PermissionError as error:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not allowed to assign this role.",
+            ) from error
+        except LookupError as error:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="Role not found."
+            ) from error
+
+
 def generate_employee_id(
     user_id: UUID,
     departments: list[Department],
@@ -134,8 +158,11 @@ def generate_employee_id(
 async def create_employee_with_auth(
     db: AsyncSession,
     payload: EmployeeCreateRequest,
+    *,
+    actor_user_id: UUID,
 ) -> EmployeeCreateResponse:
-    """Create an Auth identity, an OMS Employee record, and optionally an ACM role assignment."""
+    """Create an Auth identity, an OMS Employee record, and an ACM role assignment."""
+    await _ensure_role_can_be_granted(actor_user_id, payload.role_id)
     if not payload.department_ids:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -165,11 +192,15 @@ async def create_employee_with_auth(
             username,
             raw_password,
             send_verification_otp=payload.send_verification_otp,
+            is_active=payload.is_active,
         )
     except AuthError as error:
         raise HTTPException(status_code=error.status_code, detail=error.message) from error
     except EmailDeliveryError as error:
-        logger.exception("Failed to send employee verification OTP email")
+        logger.error(
+            "Employee verification email could not be queued: %s",
+            type(error.__cause__ or error).__name__,
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Verification email could not be delivered.",
@@ -191,7 +222,12 @@ async def create_employee_with_auth(
                 generated_employee_id,
             )
         except EmailDeliveryError as error:
-            logger.exception("Failed to send employee credentials email")
+            # The underlying error can contain the generated password, so it is not logged.
+            logger.error(
+                "Credentials email for employee %s could not be queued: %s",
+                generated_employee_id,
+                type(error.__cause__ or error).__name__,
+            )
             await run_in_threadpool(_delete_auth_user, identity.user_id)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -226,7 +262,6 @@ async def create_employee_with_auth(
         date_of_joining=payload.date_of_joining,
         date_of_leaving=payload.date_of_leaving,
         is_active=payload.is_active,
-        is_tms_user=payload.is_tms_user,
         departments=departments,
         family_members=[
             FamilyMember(
@@ -255,23 +290,25 @@ async def create_employee_with_auth(
         await run_in_threadpool(_delete_auth_user, identity.user_id)
         raise
 
-    if payload.role_id is not None:
-        async with ACMSessionFactory() as acm_db:
-            try:
-                await assign_role(acm_db, identity.user_id, payload.role_id)
-                await acm_db.commit()
-            except Exception as error:
-                await acm_db.rollback()
-                await db.delete(employee)
-                await db.commit()
-                await run_in_threadpool(_delete_auth_user, identity.user_id)
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Failed to assign ACM role to employee.",
-                ) from error
+    async with ACMSessionFactory() as acm_db:
+        try:
+            await assign_role(
+                acm_db, identity.user_id, payload.role_id, actor_user_id=actor_user_id
+            )
+            await acm_db.commit()
+        except Exception as error:
+            await acm_db.rollback()
+            # Remove the login first: it is the part that must not survive a failure.
+            await run_in_threadpool(_delete_auth_user, identity.user_id)
+            await db.delete(employee)
+            await db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Failed to assign ACM role to employee.",
+            ) from error
 
     face_enrollment_url: str | None = None
-    if payload.send_face_enrollment_link:
+    if payload.send_face_enrollment_link and payload.is_active:
         enrollment_link = await issue_face_enrollment_link(
             identity.user_id,
             email=str(payload.email),
@@ -293,7 +330,6 @@ async def create_employee_with_auth(
         designation=employee.designation,
         location=employee.location,
         is_active=employee.is_active,
-        is_tms_user=employee.is_tms_user,
         role_id=payload.role_id,
         department_ids=[dept.id for dept in departments],
         face_enrollment_url=face_enrollment_url,

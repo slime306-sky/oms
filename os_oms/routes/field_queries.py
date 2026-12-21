@@ -2,7 +2,7 @@ from datetime import date, datetime, time, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -177,6 +177,8 @@ async def list_field_queries(
     assigned_to: UUID | None = Query(default=None),
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     user=Depends(
         require_permission(
             ["oms.field_query.list", "oms.field_query.list.all"],
@@ -187,17 +189,21 @@ async def list_field_queries(
     db: AsyncSession = Depends(get_db),
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> list[FieldQuery]:
-    """List field queries. Operations sees all with filters; employees see only their own."""
+    """List field queries. Operations sees all; others see what they submitted or work on."""
     can_list_all = await check_permission(acm_db, user.id, "oms.field_query.list.all")
 
     query = (
         select(FieldQuery)
         .options(selectinload(FieldQuery.history))
-        .order_by(FieldQuery.created_at.desc())
+        .order_by(FieldQuery.created_at.desc(), FieldQuery.id)
+        .offset(offset)
+        .limit(limit)
     )
 
     if not can_list_all:
-        query = query.where(FieldQuery.user_id == user.id)
+        query = query.where(
+            or_(FieldQuery.user_id == user.id, FieldQuery.assigned_to == user.id)
+        )
     elif user_id is not None:
         query = query.where(FieldQuery.user_id == user_id)
 
@@ -231,7 +237,7 @@ async def read_field_query(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Field query not found.")
 
     can_list_all = await check_permission(acm_db, user.id, "oms.field_query.list.all")
-    if not can_list_all and query.user_id != user.id:
+    if not can_list_all and user.id not in (query.user_id, query.assigned_to):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You can only view your own field queries.",
@@ -245,12 +251,13 @@ async def expense_decision(
     payload: ExpenseDecisionRequest,
     user=Depends(require_permission("oms.field_query.approve", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> FieldQuery:
-    """Approve or reject an expense field query while it is In review."""
-    query = await load_field_query(db, query_id)
+    """Approve or reject someone else's expense field query while it is In review."""
+    query = await load_field_query(db, query_id, for_update=True)
     if query is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Field query not found.")
-    return await decide_expense_query(db, query, payload, approver_id=user.id)
+    return await decide_expense_query(db, acm_db, query, payload, approver_id=user.id)
 
 
 @router.patch("/{query_id}", response_model=FieldQueryResponse)
@@ -259,9 +266,13 @@ async def patch_field_query(
     payload: FieldQueryUpdate,
     user=Depends(require_permission("oms.field_query.update", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
 ) -> FieldQuery:
     """Assign, comment, or advance status on a field query."""
-    query = await load_field_query(db, query_id)
+    query = await load_field_query(db, query_id, for_update=True)
     if query is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Field query not found.")
-    return await update_field_query(db, query, payload, actor_id=user.id)
+    can_manage_all = await check_permission(acm_db, user.id, "oms.field_query.manage.all")
+    return await update_field_query(
+        db, query, payload, actor_id=user.id, can_manage_all=can_manage_all
+    )

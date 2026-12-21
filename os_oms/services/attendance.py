@@ -118,8 +118,13 @@ def _send_face_enrollment_email(
             save_history=False,
         )
         return True
-    except (kathayati.NotifyError, SQLAlchemyError, OSError, ValueError):
-        logger.warning("Failed to queue face enrollment email for employee_id=%s", employee_id, exc_info=True)
+    except (kathayati.NotifyError, SQLAlchemyError, OSError, ValueError) as error:
+        # The error itself can contain the enrollment link, so only its type is logged.
+        logger.warning(
+            "Face enrollment email for employee %s could not be queued: %s",
+            employee_id,
+            type(error).__name__,
+        )
         return False
 
 
@@ -168,6 +173,11 @@ async def resend_employee_face_enrollment_link(
     employee = await db.get(Employee, employee_id)
     if employee is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found.")
+    if not employee.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An inactive employee cannot receive a face enrollment link.",
+        )
     email, username = await run_in_threadpool(_lookup_auth_email_and_username, employee.user_id)
     display_name = username or f"{employee.first_name} {employee.last_name}".strip()
     return await issue_face_enrollment_link(
@@ -457,6 +467,10 @@ async def punch_out(
     employee = await db.get(Employee, current_user_id)
     if employee is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee profile not found.")
+    if not employee.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Inactive employee cannot punch out."
+        )
 
     jti = verify_face_verification_token(payload.face_verification_token, current_user_id)
     await _ensure_jti_unused(db, jti)

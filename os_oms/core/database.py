@@ -5,7 +5,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from os_oms.core.config import settings
 from os_oms.model.base import Base
 
-engine = create_async_engine(settings.database_url, pool_pre_ping=True)
+# hide_parameters keeps personal details out of logged database errors.
+engine = create_async_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
 SessionFactory = async_sessionmaker(engine, expire_on_commit=False)
 
 

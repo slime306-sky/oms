@@ -94,6 +94,7 @@ async def _setup_work_recorder_env(tmp_path: Path):
             "oms.work_record.delete",
             "oms.work_record.verify.send",
             "oms.work_record.settings.update",
+            "oms.work_record.manage.all",
         ]
         emp_perms = {
             "oms.work_record.create",
@@ -166,13 +167,23 @@ async def test_clock_in_out_multiple_sessions_same_day_and_duration(tmp_path: Pa
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            t1_in = datetime(2026, 12, 9, 9, 0, 0, tzinfo=UTC)
-            t1_out = datetime(2026, 12, 9, 11, 35, 0, tzinfo=UTC)
+            # A manager enters past sessions for the employee, so exact times can be used.
+            env["active_user"]["id"] = env["manager_id"]
+            employee = {"employee_id": str(env["employee_id"])}
+            reason = {"correction_reason": "Forgot to clock in"}
+            day = (datetime.now(UTC) - timedelta(days=2)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            work_date = day.date().isoformat()
+            t1_in = day + timedelta(hours=9)
+            t1_out = day + timedelta(hours=11, minutes=35)
 
             # 1. Clock in session #1 with optional DAR link
             r1 = await client.post(
                 "/oms/work-records/clock-in",
                 json={
+                    **employee,
+                    **reason,
                     "title": "Morning shift",
                     "notes": "Working on pipeline",
                     "dar_entry_id": str(env["dar_id"]),
@@ -182,25 +193,25 @@ async def test_clock_in_out_multiple_sessions_same_day_and_duration(tmp_path: Pa
             assert r1.status_code == 201, r1.text
             s1 = r1.json()
             assert s1["session_no"] == 1
-            assert s1["work_date"] == "2026-12-09"
+            assert s1["work_date"] == work_date
             assert s1["status"] == "active"
             assert s1["dar_entry_id"] == str(env["dar_id"])
             assert s1["duration_hours"] is None
             assert s1["duration_minutes"] is None
 
             # 2. Overlapping active session is blocked (409)
-            overlap = await client.post("/oms/work-records/clock-in", json={"title": "Second"})
+            overlap = await client.post("/oms/work-records/clock-in", json={**employee, "title": "Second"})
             assert overlap.status_code == 409
 
             # 3. GET /active returns session #1
-            active_resp = await client.get("/oms/work-records/active")
+            active_resp = await client.get("/oms/work-records/active", params=employee)
             assert active_resp.status_code == 200
             assert active_resp.json()["id"] == s1["id"]
 
             # 4. Invalid clock-out earlier than clock-in fails (400)
             bad_out = await client.post(
                 f"/oms/work-records/{s1['id']}/clock-out",
-                json={"clock_out_at": (t1_in - timedelta(minutes=5)).isoformat()},
+                json={**reason, "clock_out_at": (t1_in - timedelta(minutes=5)).isoformat()},
             )
             assert bad_out.status_code == 400
 
@@ -208,6 +219,7 @@ async def test_clock_in_out_multiple_sessions_same_day_and_duration(tmp_path: Pa
             out1 = await client.post(
                 f"/oms/work-records/{s1['id']}/clock-out",
                 json={
+                    **reason,
                     "clock_out_at": t1_out.isoformat(),
                     "notes": "Morning work done",
                 },
@@ -225,20 +237,25 @@ async def test_clock_in_out_multiple_sessions_same_day_and_duration(tmp_path: Pa
             assert dup_out.status_code == 409
 
             # 6. Start session #2 on the SAME day -> session_no == 2
-            t2_in = datetime(2026, 12, 9, 13, 0, 0, tzinfo=UTC)
-            t2_out = datetime(2026, 12, 9, 14, 15, 0, tzinfo=UTC)
+            t2_in = day + timedelta(hours=13)
+            t2_out = day + timedelta(hours=14, minutes=15)
             r2 = await client.post(
                 "/oms/work-records/clock-in",
-                json={"title": "Afternoon shift", "clock_in_at": t2_in.isoformat()},
+                json={
+                    **employee,
+                    **reason,
+                    "title": "Afternoon shift",
+                    "clock_in_at": t2_in.isoformat(),
+                },
             )
             assert r2.status_code == 201, r2.text
             s2 = r2.json()
             assert s2["session_no"] == 2
-            assert s2["work_date"] == "2026-12-09"
+            assert s2["work_date"] == work_date
 
             out2 = await client.post(
                 f"/oms/work-records/{s2['id']}/clock-out",
-                json={"clock_out_at": t2_out.isoformat()},
+                json={**reason, "clock_out_at": t2_out.isoformat()},
             )
             assert out2.status_code == 200
             assert out2.json()["duration_hours"] == 1
@@ -248,7 +265,7 @@ async def test_clock_in_out_multiple_sessions_same_day_and_duration(tmp_path: Pa
             # 7. List returns both sessions for that day
             list_resp = await client.get(
                 "/oms/work-records",
-                params={"work_date": "2026-12-09"},
+                params={"work_date": work_date},
             )
             assert list_resp.status_code == 200
             items = list_resp.json()
@@ -268,6 +285,9 @@ async def test_activity_verification_links_and_expiry_tracking(
         sent_emails.append(kwargs)
 
     monkeypatch.setattr(work_service_module.kathayati, "notify", fake_notify)
+    monkeypatch.setattr(
+        work_service_module, "_lookup_active_auth_user_id", lambda _email: env["employee_id"]
+    )
 
     try:
         transport = httpx.ASGITransport(app=app)
@@ -510,7 +530,7 @@ async def test_patch_get_verify_and_permissions_declared(tmp_path: Path) -> None
             assert patch_resp.json()["title"] == "Updated shift title"
             assert patch_resp.json()["dar_entry_id"] == str(env["dar_id"])
 
-            # Manager sends verification link; employee clicks GET /verify/{token}
+            # Opening the link only shows a preview; the confirmation is a separate POST
             env["active_user"]["id"] = env["manager_id"]
             link_resp = await client.post(f"/oms/work-records/{record_id}/verification-link")
             assert link_resp.status_code == 201
@@ -518,8 +538,12 @@ async def test_patch_get_verify_and_permissions_declared(tmp_path: Path) -> None
 
             get_verify = await client.get(f"/oms/work-records/verify/{token}")
             assert get_verify.status_code == 200
-            assert get_verify.json()["verified"] is True
-            assert get_verify.json()["verification_status"] == "verified"
+            assert get_verify.json()["verified"] is False
+            assert get_verify.json()["confirmation_required"] is True
+            confirmed = await client.post(f"/oms/work-records/verify/{token}")
+            assert confirmed.status_code == 200
+            assert confirmed.json()["verified"] is True
+            assert confirmed.json()["verification_status"] == "verified"
     finally:
         await env["cleanup"]()
 
@@ -576,12 +600,16 @@ async def test_global_reminder_settings_and_hourly_scheduler(
             assert put_resp.json()["reminder_interval_minutes"] == 60
             assert put_resp.json()["verification_ttl_minutes"] == 15
 
-            # Employee clocks in at t0 (60 min ago) with work_mode=wfh
-            env["active_user"]["id"] = env["employee_id"]
+            # Manager records that the employee started at t0 (60 min ago) with work_mode=wfh
             t0 = datetime.now(UTC).replace(second=0, microsecond=0) - timedelta(minutes=60)
             clock_in = await client.post(
                 "/oms/work-records/clock-in",
-                json={"clock_in_at": t0.isoformat(), "work_mode": "wfh"},
+                json={
+                    "employee_id": str(env["employee_id"]),
+                    "clock_in_at": t0.isoformat(),
+                    "correction_reason": "Forgot to clock in",
+                    "work_mode": "wfh",
+                },
             )
             assert clock_in.status_code == 201
             assert clock_in.json()["work_mode"] == "wfh"

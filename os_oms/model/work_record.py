@@ -7,10 +7,12 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy import Enum as SQLEnum
 from sqlalchemy.orm import relationship
@@ -47,6 +49,13 @@ class WorkRecord(Base, UUIDPrimaryKeyMixin, TimestampMixin):
             "session_no",
             name="uq_work_records_employee_date_session_no",
         ),
+        Index(
+            "uq_work_records_one_active_per_employee",
+            "employee_id",
+            unique=True,
+            postgresql_where=text("status = 'ACTIVE'"),
+            sqlite_where=text("status = 'ACTIVE'"),
+        ),
     )
 
     employee_id = Column(
@@ -70,7 +79,7 @@ class WorkRecord(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         server_default="ON_SITE",
     )
 
-    # Optional context & DAR link
+    # Optional context, DAR link, & TMS task link (logical reference, no cross-DB FK)
     title = Column(String(255), nullable=True)
     notes = Column(Text, nullable=True)
     dar_entry_id = Column(
@@ -79,6 +88,7 @@ class WorkRecord(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=True,
         index=True,
     )
+    tms_task_id = Column(Integer, nullable=True, index=True)
 
     # Clock-in / clock-out & persisted hours/minutes
     clock_in_at = Column(DateTime(timezone=True), nullable=False, index=True)
@@ -87,6 +97,8 @@ class WorkRecord(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     duration_minutes = Column(Integer, nullable=True)
     total_minutes = Column(Integer, nullable=True)
     end_reason = Column(String(64), nullable=True)
+    time_correction_reason = Column(Text, nullable=True)
+    time_corrected_by = Column(Uuid, nullable=True)
 
     # Active-working link verification state & full ping history (all in this single table)
     verification_status = Column(

@@ -61,8 +61,22 @@ async def _next_sr_no_and_custom_id(
     return next_sr, custom_id
 
 
-async def load_dar_entry(db: AsyncSession, dar_id: UUID) -> DarEntry | None:
-    result = await db.execute(
+def ensure_dar_unlocked(entry: DarEntry) -> None:
+    if (
+        entry.dar_type == DarType.TASK
+        and entry.task_detail is not None
+        and entry.task_detail.lock_in_recorder
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Task DAR entry is locked in recorder and cannot be modified.",
+        )
+
+
+async def load_dar_entry(
+    db: AsyncSession, dar_id: UUID, *, for_update: bool = False
+) -> DarEntry | None:
+    query = (
         select(DarEntry)
         .options(
             selectinload(DarEntry.sales_detail).selectinload(DarSalesEntry.customer),
@@ -70,7 +84,9 @@ async def load_dar_entry(db: AsyncSession, dar_id: UUID) -> DarEntry | None:
         )
         .where(DarEntry.id == dar_id)
     )
-    return result.scalar_one_or_none()
+    if for_update:
+        query = query.with_for_update()
+    return (await db.execute(query)).scalar_one_or_none()
 
 
 async def create_sales_dar(
@@ -188,15 +204,7 @@ async def update_dar_entry(
     entry: DarEntry,
     payload: DarUpdate,
 ) -> DarEntry:
-    if (
-        entry.dar_type == DarType.TASK
-        and entry.task_detail is not None
-        and entry.task_detail.lock_in_recorder
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Task DAR entry is locked in recorder and cannot be modified.",
-        )
+    ensure_dar_unlocked(entry)
 
     data = payload.model_dump(exclude_unset=True)
     sales_update = data.pop("sales_detail", None)

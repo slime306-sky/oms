@@ -5,6 +5,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from os_oms.model.dar import DarType, SalesLeadType
+from os_oms.utils.limits import BoundedForm, LongText
 
 
 class CustomerBase(BaseModel):
@@ -22,7 +23,9 @@ class CustomerBase(BaseModel):
 
 
 class CustomerCreate(CustomerBase):
-    pass
+    site_address: LongText | None = None
+    remark: LongText | None = None
+    requirement: LongText | None = None
 
 
 class CustomerUpdate(BaseModel):
@@ -31,12 +34,12 @@ class CustomerUpdate(BaseModel):
     area: str | None = Field(default=None, max_length=255)
     village_city: str | None = Field(default=None, max_length=255)
     contact_details: str | None = Field(default=None, max_length=255)
-    site_address: str | None = None
+    site_address: LongText | None = None
     source: str | None = Field(default=None, max_length=100)
     category: str | None = Field(default=None, max_length=100)
     customer_type: str | None = Field(default=None, max_length=100)
-    remark: str | None = None
-    requirement: str | None = None
+    remark: LongText | None = None
+    requirement: LongText | None = None
 
 
 class CustomerResponse(CustomerBase):
@@ -52,7 +55,7 @@ class DarCommonCreate(BaseModel):
     reporty_id: UUID | None = None
     department_id: int
     title: str = Field(..., min_length=1, max_length=255)
-    description: str | None = None
+    description: LongText | None = None
     location: str | None = Field(default=None, max_length=255)
     activity_time: time | None = None
 
@@ -64,12 +67,12 @@ class DarSalesCreate(DarCommonCreate):
 
     category: str | None = Field(default=None, max_length=100)
     sales_type: str | None = Field(default=None, max_length=100)
-    activity: str = Field(..., min_length=1)
-    followup_action: str | None = None
-    response: str | None = None
+    activity: LongText = Field(..., min_length=1)
+    followup_action: LongText | None = None
+    response: LongText | None = None
     source: str | None = Field(default=None, max_length=100)
-    remark: str | None = None
-    requirement: str | None = None
+    remark: LongText | None = None
+    requirement: LongText | None = None
 
     @model_validator(mode="after")
     def validate_lead_type_fields(self) -> "DarSalesCreate":
@@ -97,30 +100,30 @@ class DarTaskCreate(DarCommonCreate):
     """Skeleton schema for Task DAR entries (to be connected to ToDo later)."""
 
     task_id: str | None = Field(default=None, max_length=100)
-    activity_form: dict[str, Any] | None = None
+    activity_form: BoundedForm | None = None
     lock_in_recorder: bool = False
 
 
 class DarSalesUpdate(BaseModel):
     category: str | None = Field(default=None, max_length=100)
     sales_type: str | None = Field(default=None, max_length=100)
-    activity: str | None = Field(default=None, min_length=1)
-    followup_action: str | None = None
-    response: str | None = None
+    activity: LongText | None = Field(default=None, min_length=1)
+    followup_action: LongText | None = None
+    response: LongText | None = None
     source: str | None = Field(default=None, max_length=100)
-    remark: str | None = None
-    requirement: str | None = None
+    remark: LongText | None = None
+    requirement: LongText | None = None
 
 
 class DarTaskUpdate(BaseModel):
     task_id: str | None = Field(default=None, max_length=100)
-    activity_form: dict[str, Any] | None = None
+    activity_form: BoundedForm | None = None
     lock_in_recorder: bool | None = None
 
 
 class DarUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=255)
-    description: str | None = None
+    description: LongText | None = None
     location: str | None = Field(default=None, max_length=255)
     activity_time: time | None = None
     sales_detail: DarSalesUpdate | None = None
