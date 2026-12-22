@@ -11,9 +11,12 @@ requires-python = ">=3.11"
 dependencies = [
     "alembic>=1.13,<2.0",
     "asyncpg>=0.29,<1.0",
+    "email-validator>=2.0,<3.0",
     "fastapi>=0.115,<1.0",
     "os-acm @ git+https://github.com/LA-Lets/access_control.git@main",
     "os-auth @ git+https://github.com/LA-Lets/auth.git@main",
+    # CRM owns customers and inquiries; OMS calls os_crm.integration in-process.
+    "os-crm @ git+https://github.com/LA-Lets/crm.git@main",
     "pydantic-settings>=2.6,<3.0",
     "python-dotenv>=1.0,<2.0",
     "python-multipart>=0.0.9,<1.0",
@@ -48,7 +51,7 @@ extend-exclude = ["tests", "testsprite_tests", "build", "**/test_*.py", "**/conf
 select = ["E", "W", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["os_auth", "os_acm", "os_oms"]
+known-first-party = ["os_auth", "os_acm", "os_crm", "os_oms"]
 
 [tool.ruff.lint.flake8-bugbear]
 extend-immutable-calls = [

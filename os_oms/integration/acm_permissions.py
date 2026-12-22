@@ -36,12 +36,6 @@ add_permission("oms.dar.update", "Update an OMS DAR entry")
 add_permission("oms.dar.delete", "Delete an OMS DAR entry")
 add_permission("oms.dar.manage.all", "Create and change other employees' OMS DAR entries")
 
-add_permission("oms.customer.create", "Create OMS customers")
-add_permission("oms.customer.list", "List OMS customers")
-add_permission("oms.customer.read", "Read an OMS customer")
-add_permission("oms.customer.update", "Update an OMS customer")
-add_permission("oms.customer.delete", "Delete an OMS customer")
-
 add_permission("oms.work_record.create", "Clock in and create OMS work records")
 add_permission("oms.work_record.list", "List own OMS work records")
 add_permission("oms.work_record.list.all", "List all OMS work records")

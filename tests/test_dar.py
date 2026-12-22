@@ -1,6 +1,6 @@
 from datetime import date
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -13,6 +13,7 @@ from os_acm.services.access import get_current_user
 from os_oms.core.database import get_db as get_oms_db
 from os_oms.main import app
 from os_oms.model import Base, Department, Employee
+from tests.crm_support import Activity, CRMTestDB, Customer, Inquiry
 
 
 async def _setup_dar_test_env():
@@ -67,11 +68,6 @@ async def _setup_dar_test_env():
             "oms.dar.read",
             "oms.dar.update",
             "oms.dar.delete",
-            "oms.customer.create",
-            "oms.customer.list",
-            "oms.customer.read",
-            "oms.customer.update",
-            "oms.customer.delete",
         ]
         for perm_name in perm_names:
             perm = Permission(name=perm_name, service_id=service.id)
@@ -100,114 +96,160 @@ async def _setup_dar_test_env():
     return user_id, dept_id, oms_engine, acm_engine
 
 
-async def test_dar_sales_new_and_old_and_customers() -> None:
+def _sales_body(dept_id: int, **overrides) -> dict:
+    body = {
+        "activity_date": "2026-12-08",
+        "department_id": dept_id,
+        "title": "Initial site visit",
+        "description": "Met client at site",
+        "location": "Ahmedabad",
+        "activity_time": "10:30:00",
+        "lead_type": "new",
+        "channel": "VISIT",
+        "execution_status": "COMPLETED",
+        "type_code": "NEW",
+        "location_code": "LOCAL",
+        "category_code": "SALES",
+        "activity_code": "DEMO",
+        "followup_action_code": "EMAIL",
+        "response_code": "HOT",
+        "source_code": "REFERENCED-SELF",
+        "application_type_code": "COMMERCIAL",
+        "remark": "Hot lead",
+        "requirement": "10kW rooftop",
+        "customer": {
+            "name": "Acme Industries",
+            "contact_person": "Vikram Shah",
+            "area": "GIDC",
+            "city": "Ahmedabad",
+            "phone": "+91-9876543210",
+            "site_address": "Plot 42, GIDC Estate",
+        },
+    }
+    body.update(overrides)
+    return body
+
+
+def _old_body(dept_id: int, customer_id: str, **overrides) -> dict:
+    body = {
+        "activity_date": "2026-12-08",
+        "department_id": dept_id,
+        "title": "Follow-up call",
+        "activity_time": "15:00:00",
+        "lead_type": "old",
+        "customer_id": customer_id,
+        "channel": "CALL",
+        "execution_status": "COMPLETED",
+        "activity_code": "OTHER",
+        "response_code": "WARM",
+        "remark": "Discussed pricing",
+    }
+    body.update(overrides)
+    return body
+
+
+async def test_dar_sales_goes_through_crm() -> None:
     user_id, dept_id, oms_engine, acm_engine = await _setup_dar_test_env()
+    crm = await CRMTestDB().start()
     try:
         client = TestClient(app)
 
-        # 1. Create NEW sales DAR -> creates customer + auto custom_id EMP01-20261208-001
-        new_resp = client.post(
-            "/oms/dar/sales",
-            json={
-                "activity_date": "2026-12-08",
-                "department_id": dept_id,
-                "title": "Initial site visit",
-                "description": "Met client at site",
-                "location": "Ahmedabad",
-                "activity_time": "10:30:00",
-                "lead_type": "new",
-                "category": "Solar",
-                "sales_type": "B2B",
-                "activity": "Product demo",
-                "followup_action": "Send quotation",
-                "response": "Positive",
-                "source": "Referral",
-                "remark": "Hot lead",
-                "requirement": "10kW rooftop",
-                "customer": {
-                    "name": "Acme Industries",
-                    "contact_person": "Vikram Shah",
-                    "area": "GIDC",
-                    "village_city": "Ahmedabad",
-                    "contact_details": "+91-9876543210",
-                    "site_address": "Plot 42, GIDC Estate",
-                },
-            },
-        )
+        # 1. NEW lead: CRM creates the customer and the inquiry; OMS keeps only the ids.
+        new_resp = client.post("/oms/dar/sales", json=_sales_body(dept_id))
         assert new_resp.status_code == 201, new_resp.text
         new_data = new_resp.json()
         today_code = date.today().strftime("%d%m%y")
         assert new_data["sr_no"] == 1
         assert new_data["custom_id"] == f"EMP01{today_code}001"
-        assert new_data["dar_type"] == "sales"
-        assert new_data["reporty_id"] == str(user_id)
-        assert new_data["sales_detail"]["lead_type"] == "new"
-        assert new_data["sales_detail"]["customer"]["name"] == "Acme Industries"
-        customer_id = new_data["sales_detail"]["customer_id"]
+        detail = new_data["sales_detail"]
+        assert detail["lead_type"] == "new"
+        assert detail["crm_inquiry_no"].startswith("INQ-")
+        assert "customer" not in detail
+        customer_id = detail["customer_id"]
+        async with crm.factory() as crm_db:
+            customer = await crm_db.get(Customer, UUID(customer_id))
+            assert customer.name == "Acme Industries" and customer.origin == "DAR"
+            inquiry = await crm_db.get(Inquiry, UUID(detail["crm_inquiry_id"]))
+            assert (inquiry.stage, inquiry.owner_id) == ("UCC", user_id)
+            assert inquiry.source_dar_entry_id == UUID(new_data["id"])
 
-        # 2. Create OLD sales DAR -> links existing customer_id, only general + activity/followup/response
-        old_resp = client.post(
-            "/oms/dar/sales",
-            json={
-                "activity_date": "2026-12-08",
-                "department_id": dept_id,
-                "title": "Follow-up call",
-                "location": "Office",
-                "activity_time": "15:00:00",
-                "lead_type": "old",
-                "customer_id": customer_id,
-                "activity": "Discussed pricing",
-                "followup_action": "Schedule final meeting",
-                "response": "Requested 5% discount",
-            },
-        )
+        # 2. OLD lead: activity on the same open inquiry.
+        old_resp = client.post("/oms/dar/sales", json=_old_body(dept_id, customer_id))
         assert old_resp.status_code == 201, old_resp.text
         old_data = old_resp.json()
         assert old_data["sr_no"] == 2
-        assert old_data["custom_id"] == f"EMP01{today_code}002"
-        assert old_data["sales_detail"]["lead_type"] == "old"
-        assert old_data["sales_detail"]["customer_id"] == customer_id
+        assert old_data["sales_detail"]["crm_inquiry_id"] == detail["crm_inquiry_id"]
+        assert await crm.count(Activity) == 2
 
-        # 3. Validation: NEW without customer fails
-        bad_new = client.post(
-            "/oms/dar/sales",
-            json={
-                "activity_date": "2026-12-08",
-                "department_id": dept_id,
-                "title": "Missing customer",
-                "lead_type": "new",
-                "category": "Solar",
-                "sales_type": "B2B",
-                "source": "Walk-in",
-                "activity": "Call",
-            },
+        # 3. Shape validation stays in OMS.
+        bad_new = _sales_body(dept_id)
+        del bad_new["customer"]
+        assert client.post("/oms/dar/sales", json=bad_new).status_code == 422
+        bad_old = _old_body(dept_id, customer_id)
+        del bad_old["customer_id"]
+        assert client.post("/oms/dar/sales", json=bad_old).status_code == 422
+
+        # 4. CRM rejections reach the client and nothing is saved.
+        rejected = client.post("/oms/dar/sales", json=_sales_body(dept_id, response_code="MEH"))
+        assert rejected.status_code == 422
+        assert rejected.json()["detail"]["code"] == "validation"
+        assert "response_code" in rejected.json()["detail"]["field_errors"]
+        unknown = client.post("/oms/dar/sales", json=_old_body(dept_id, str(uuid4())))
+        assert unknown.status_code == 404
+        assert len(client.get("/oms/dar", params={"dar_type": "sales"}).json()) == 2
+        assert await crm.count(Inquiry) == 1
+
+        # 5. Idempotency-Key makes retries safe.
+        headers = {"Idempotency-Key": "retry-1"}
+        first = client.post(
+            "/oms/dar/sales", json=_old_body(dept_id, customer_id), headers=headers
         )
-        assert bad_new.status_code == 422
-
-        # 4. Validation: OLD without customer_id fails
-        bad_old = client.post(
-            "/oms/dar/sales",
-            json={
-                "activity_date": "2026-12-08",
-                "department_id": dept_id,
-                "title": "Missing customer_id",
-                "lead_type": "old",
-                "activity": "Call",
-            },
+        again = client.post(
+            "/oms/dar/sales", json=_old_body(dept_id, customer_id), headers=headers
         )
-        assert bad_old.status_code == 422
+        assert first.status_code == 201 and again.status_code == 201
+        assert first.json()["id"] == again.json()["id"]
+        assert await crm.count(Activity) == 3
 
-        # 5. List customers & filter DAR entries
-        cust_list = client.get("/oms/dar/customers", params={"search": "Acme"})
-        assert cust_list.status_code == 200
-        assert len(cust_list.json()) == 1
+        # 6. Edits: lead type and customer are fixed; activity edits become CRM corrections.
+        old_id = old_data["id"]
+        locked = client.patch(f"/oms/dar/{old_id}", json={"sales_detail": {"lead_type": "new"}})
+        assert locked.status_code == 422
+        locked = client.patch(
+            f"/oms/dar/{old_id}", json={"sales_detail": {"customer_id": str(uuid4())}}
+        )
+        assert locked.status_code == 422
+        corrected = client.patch(
+            f"/oms/dar/{old_id}", json={"sales_detail": {"response_code": "HOT"}}
+        )
+        assert corrected.status_code == 200, corrected.text
+        new_activity = corrected.json()["sales_detail"]["crm_activity_id"]
+        assert new_activity != old_data["sales_detail"]["crm_activity_id"]
+        by_id = {str(a.id): a for a in await crm.activities()}
+        assert by_id[new_activity].response_code == "HOT"
+        assert by_id[old_data["sales_detail"]["crm_activity_id"]].superseded_by_id is not None
+        bad_code = client.patch(
+            f"/oms/dar/{old_id}", json={"sales_detail": {"response_code": "MEH"}}
+        )
+        assert bad_code.status_code == 422
+        unchanged = client.get(f"/oms/dar/{old_id}").json()["sales_detail"]
+        assert unchanged["response_code"] == "HOT"
 
-        dar_list = client.get("/oms/dar", params={"dar_type": "sales", "lead_type": "old"})
-        assert dar_list.status_code == 200
-        assert len(dar_list.json()) == 1
-        assert dar_list.json()[0]["id"] == old_data["id"]
+        # 7. Deleting a follow-up DAR voids its CRM activity; the intake DAR is locked.
+        assert client.delete(f"/oms/dar/{old_id}").status_code == 204
+        assert by_id[new_activity].id in {a.id for a in await crm.activities() if a.is_voided}
+        intake = client.delete(f"/oms/dar/{new_data['id']}")
+        assert intake.status_code == 409
+        assert intake.json()["detail"]["code"] == "intake_dar_locked"
+
+        # 8. OMS no longer serves customers.
+        assert client.get("/oms/dar/customers").status_code == 422
+
+        dar_list = client.get("/oms/dar", params={"dar_type": "sales", "customer_id": customer_id})
+        assert {row["id"] for row in dar_list.json()} >= {new_data["id"]}
     finally:
         app.dependency_overrides.clear()
+        await crm.stop()
         await oms_engine.dispose()
         await acm_engine.dispose()
 

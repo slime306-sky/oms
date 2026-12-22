@@ -10,7 +10,7 @@ from sqlalchemy.orm import selectinload
 
 from os_acm.services.access import get_user_role_level
 from os_oms.core.config import settings
-from os_oms.model.dar import DarEntry, DarSalesEntry
+from os_oms.model.dar import DarEntry
 from os_oms.model.department import Department, employee_departments
 from os_oms.model.employee import Employee
 from os_oms.model.expense import Expense, ExpenseAttachment, ExpenseStatus
@@ -105,9 +105,7 @@ async def _load_dar_for_autofill(
     dar_entry = (
         await db.execute(
             select(DarEntry)
-            .options(
-                selectinload(DarEntry.sales_detail).selectinload(DarSalesEntry.customer)
-            )
+            .options(selectinload(DarEntry.sales_detail))
             .where(DarEntry.id == dar_entry_id)
         )
     ).scalar_one_or_none()
@@ -195,17 +193,9 @@ async def create_expense(
             location = dar_entry.location
         if activity is None:
             if dar_entry.sales_detail is not None:
-                activity = dar_entry.sales_detail.activity
+                activity = dar_entry.sales_detail.activity_code
             else:
                 activity = dar_entry.title
-        if dar_entry.sales_detail is not None and dar_entry.sales_detail.customer is not None:
-            customer = dar_entry.sales_detail.customer
-            if call_name is None:
-                call_name = customer.name or customer.contact_person
-            if area is None:
-                area = customer.area
-            if city is None:
-                city = customer.village_city
 
     expense = Expense(
         dar_entry_id=dar_entry.id if dar_entry is not None else None,

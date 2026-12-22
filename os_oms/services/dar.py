@@ -1,13 +1,23 @@
-from datetime import date
-from uuid import UUID
+from datetime import UTC, date, datetime, time
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from os_oms.model.customer import Customer
-from os_oms.model.dar import DarEntry, DarSalesEntry, DarTaskEntry, DarType, SalesLeadType
+from os_crm.integration import (
+    CRMIngestRejected,
+    DarActivity,
+    DarCorrectionEvent,
+    DarCustomer,
+    DarSalesEvent,
+    DarVoidEvent,
+    ingest_dar_correction,
+    ingest_dar_sales,
+    void_dar_activity,
+)
+from os_oms.model.dar import DarEntry, DarSalesEntry, DarTaskEntry, DarType
 from os_oms.model.department import Department, employee_departments
 from os_oms.model.employee import Employee
 from os_oms.schema.dar import DarSalesCreate, DarTaskCreate, DarUpdate
@@ -79,7 +89,7 @@ async def load_dar_entry(
     query = (
         select(DarEntry)
         .options(
-            selectinload(DarEntry.sales_detail).selectinload(DarSalesEntry.customer),
+            selectinload(DarEntry.sales_detail),
             selectinload(DarEntry.task_detail),
         )
         .where(DarEntry.id == dar_id)
@@ -89,48 +99,94 @@ async def load_dar_entry(
     return (await db.execute(query)).scalar_one_or_none()
 
 
+ACTIVITY_FIELDS = (
+    "channel",
+    "execution_status",
+    "type_code",
+    "location_code",
+    "category_code",
+    "activity_code",
+    "followup_action_code",
+    "response_code",
+    "remark",
+    "followup_due_at",
+)
+
+_IDEMPOTENCY_NAMESPACE = uuid5(NAMESPACE_URL, "os-oms/dar-sales")
+
+
+def crm_http_error(error: CRMIngestRejected) -> HTTPException:
+    """Pass CRM's rejection to the DAR client; nothing was saved."""
+    detail: dict[str, object] = {"code": error.code, "message": error.message}
+    if error.field_errors:
+        detail["field_errors"] = error.field_errors
+    return HTTPException(status_code=error.status_code, detail=detail)
+
+
+def _occurred_at(activity_date: date, activity_time: time | None) -> datetime:
+    when = activity_time or datetime.now(UTC).time().replace(microsecond=0)
+    return datetime.combine(activity_date, when.replace(tzinfo=None), tzinfo=UTC)
+
+
+def _dar_activity(values: dict[str, object], occurred_at: datetime) -> DarActivity:
+    return DarActivity(
+        **{field: values.get(field) for field in ACTIVITY_FIELDS}, occurred_at=occurred_at
+    )
+
+
+async def _find_by_idempotency_key(db: AsyncSession, key: str) -> DarEntry | None:
+    entry_id = await db.scalar(
+        select(DarSalesEntry.dar_entry_id).where(DarSalesEntry.idempotency_key == key)
+    )
+    return await load_dar_entry(db, entry_id) if entry_id is not None else None
+
+
 async def create_sales_dar(
     db: AsyncSession,
     payload: DarSalesCreate,
     default_reporty_id: UUID,
+    *,
+    acm_db: AsyncSession | None = None,
+    idempotency_key: str | None = None,
 ) -> DarEntry:
+    """Record the DAR in CRM first; save it in OMS only if CRM accepts it."""
     reporty_id = payload.reporty_id or default_reporty_id
     employee, _department = await _validate_reporty_and_department(
         db, reporty_id, payload.department_id
     )
 
-    if payload.lead_type == SalesLeadType.NEW:
-        customer_data = payload.customer
-        assert customer_data is not None
-        customer = Customer(
-            name=customer_data.name,
-            contact_person=customer_data.contact_person,
-            area=customer_data.area,
-            village_city=customer_data.village_city,
-            contact_details=customer_data.contact_details,
-            site_address=customer_data.site_address,
-            source=customer_data.source or payload.source,
-            category=customer_data.category or payload.category,
-            customer_type=customer_data.customer_type or payload.sales_type,
-            remark=customer_data.remark or payload.remark,
-            requirement=customer_data.requirement or payload.requirement,
-        )
-        db.add(customer)
-        await db.flush()
-        customer_id = customer.id
+    scoped_key = f"{reporty_id}:{idempotency_key}" if idempotency_key else None
+    if scoped_key is not None:
+        existing = await _find_by_idempotency_key(db, scoped_key)
+        if existing is not None:
+            return existing
+        # Same key → same DAR id → CRM sees an identical event and replays its receipt.
+        dar_id = uuid5(_IDEMPOTENCY_NAMESPACE, scoped_key)
     else:
-        assert payload.customer_id is not None
-        existing_customer = await db.get(Customer, payload.customer_id)
-        if existing_customer is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Customer not found.",
-            )
-        customer_id = existing_customer.id
+        dar_id = uuid4()
+
+    values = payload.model_dump()
+    event = DarSalesEvent(
+        event_id=f"dar:{dar_id}",
+        dar_entry_id=dar_id,
+        reporter_id=reporty_id,
+        lead_type=payload.lead_type.value,
+        customer=DarCustomer(**payload.customer.model_dump()) if payload.customer else None,
+        customer_id=payload.customer_id,
+        source_code=payload.source_code,
+        application_type_code=payload.application_type_code,
+        requirement=payload.requirement,
+        activity=_dar_activity(values, _occurred_at(payload.activity_date, payload.activity_time)),
+    )
+    try:
+        result = await ingest_dar_sales(event, acm_session=acm_db)
+    except CRMIngestRejected as error:
+        raise crm_http_error(error) from None
 
     sr_no, custom_id = await _next_sr_no_and_custom_id(db, employee)
 
     entry = DarEntry(
+        id=dar_id,
         custom_id=custom_id,
         sr_no=sr_no,
         activity_date=payload.activity_date,
@@ -143,15 +199,15 @@ async def create_sales_dar(
         activity_time=payload.activity_time,
         sales_detail=DarSalesEntry(
             lead_type=payload.lead_type,
-            customer_id=customer_id,
-            category=payload.category,
-            sales_type=payload.sales_type,
-            activity=payload.activity,
-            followup_action=payload.followup_action,
-            response=payload.response,
-            source=payload.source,
-            remark=payload.remark,
+            customer_id=result.customer_id,
+            crm_inquiry_id=result.inquiry_id,
+            crm_inquiry_no=result.inquiry_no,
+            crm_activity_id=result.activity_id,
+            idempotency_key=scoped_key,
+            source_code=payload.source_code,
+            application_type_code=payload.application_type_code,
             requirement=payload.requirement,
+            **{field: values.get(field) for field in ACTIVITY_FIELDS},
         ),
     )
     db.add(entry)
@@ -160,6 +216,47 @@ async def create_sales_dar(
     loaded = await load_dar_entry(db, entry.id)
     assert loaded is not None
     return loaded
+
+
+async def correct_sales_in_crm(
+    entry: DarEntry,
+    changes: dict[str, object],
+    actor_id: UUID,
+    *,
+    acm_db: AsyncSession | None = None,
+) -> UUID | None:
+    """Send a sales-field edit to CRM as a correction; returns the new CRM activity id."""
+    detail = entry.sales_detail
+    merged = {field: getattr(detail, field) for field in ACTIVITY_FIELDS}
+    merged.update(changes)
+    event = DarCorrectionEvent(
+        event_id=f"dar:{entry.id}:correction:{uuid4()}",
+        dar_entry_id=entry.id,
+        reporter_id=actor_id,
+        activity=_dar_activity(merged, _occurred_at(entry.activity_date, entry.activity_time)),
+    )
+    try:
+        result = await ingest_dar_correction(event, acm_session=acm_db)
+    except CRMIngestRejected as error:
+        raise crm_http_error(error) from None
+    return result.activity_id
+
+
+async def void_sales_in_crm(
+    entry: DarEntry, actor_id: UUID, *, acm_db: AsyncSession | None = None
+) -> None:
+    """Before deleting a sales DAR, void its CRM activity (refused for the intake DAR)."""
+    event = DarVoidEvent(
+        event_id=f"dar:{entry.id}:void",
+        dar_entry_id=entry.id,
+        reporter_id=actor_id,
+        reason="DAR entry deleted in OMS",
+    )
+    try:
+        await void_dar_activity(event, acm_session=acm_db)
+    except CRMIngestRejected as error:
+        if error.code != "not_found":  # nothing active in CRM: deleting is safe
+            raise crm_http_error(error) from None
 
 
 async def create_task_dar(
@@ -203,6 +300,9 @@ async def update_dar_entry(
     db: AsyncSession,
     entry: DarEntry,
     payload: DarUpdate,
+    *,
+    actor_id: UUID | None = None,
+    acm_db: AsyncSession | None = None,
 ) -> DarEntry:
     ensure_dar_unlocked(entry)
 
@@ -224,8 +324,14 @@ async def update_dar_entry(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="sales_detail can only be updated on a sales DAR entry.",
             )
-        for field, value in sales_update.items():
-            setattr(entry.sales_detail, field, value)
+        if sales_update:
+            # CRM records the correction first; OMS mirrors it only if CRM accepts it.
+            new_activity_id = await correct_sales_in_crm(
+                entry, sales_update, actor_id or entry.reporty_id, acm_db=acm_db
+            )
+            for field, value in sales_update.items():
+                setattr(entry.sales_detail, field, value)
+            entry.sales_detail.crm_activity_id = new_activity_id
 
     if task_update is not None:
         if entry.dar_type != DarType.TASK or entry.task_detail is None:

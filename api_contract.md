@@ -52,6 +52,16 @@ Order Management System (`os-oms`) HTTP API contract.
 ### DAR entries
 
 - A task DAR with `lock_in_recorder: true` can be neither changed nor deleted (`409`).
+- **CRM owns customers and inquiries.** OMS has no customer records and no `/oms/dar/customers` routes; clients search customers with `GET /crm/customers` and read lookup codes from `GET /crm/masters/{group}`.
+- `POST /oms/dar/sales` records the DAR in CRM before saving it:
+  - `lead_type: "new"` needs `customer` (name required; contact_person, phone, email, area, city, state, country, site_address, customer_type, remark), `source_code` and `application_type_code`. CRM creates the customer and an inquiry in stage `UCC`.
+  - `lead_type: "old"` needs `customer_id` (a CRM customer). The activity goes to that customer's latest open inquiry, which must be owned by the reporting employee (or they need `crm.inquiry.manage.all`).
+  - Activity fields are CRM codes: `channel` (CALL, WHATSAPP_MSG, EMAIL, VISIT, MEETING), `execution_status` (PLANNED, COMPLETED), `activity_code`, `response_code` (required), and optional `type_code`, `location_code`, `category_code`, `followup_action_code`, `remark`, `followup_due_at`. Only completed calls with a response and a remark count toward CRM's seven-call rule.
+  - If CRM refuses, nothing is saved and the reply carries CRM's status (`403`, `404`, `409`, `422`) with `detail: {code, message, field_errors?}` — for example `validation`, `no_open_inquiry`, `not_inquiry_owner`.
+  - The response's `sales_detail` holds `customer_id`, `crm_inquiry_id`, `crm_inquiry_no` and `crm_activity_id`.
+  - Send an `Idempotency-Key` header (max 100 characters) to make retries safe: the same key from the same employee returns the same DAR.
+- `PATCH /oms/dar/{id}` with `sales_detail` may change only the activity fields; `lead_type`, `customer_id` and customer details are fixed (`422`). Each change is recorded in CRM as a correction that supersedes the previous activity.
+- Deleting a sales DAR voids its CRM activity. The DAR that created an inquiry cannot be deleted (`409`, `intake_dar_locked`).
 
 ### Files
 

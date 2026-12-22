@@ -4,6 +4,7 @@ from sqlalchemy import (
     Boolean,
     Column,
     Date,
+    DateTime,
     ForeignKey,
     Integer,
     JSON,
@@ -78,6 +79,8 @@ class DarEntry(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
 
 class DarSalesEntry(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """Sales detail of a DAR. Customers and inquiries live in CRM; only their ids are kept."""
+
     __tablename__ = "dar_sales_entries"
 
     dar_entry_id = Column(
@@ -92,23 +95,29 @@ class DarSalesEntry(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=False,
         index=True,
     )
-    customer_id = Column(
-        Uuid,
-        ForeignKey("customers.id", ondelete="RESTRICT"),
-        nullable=False,
-        index=True,
-    )
-    category = Column(String(100), nullable=True)
-    sales_type = Column(String(100), nullable=True)
-    activity = Column(Text, nullable=False)
-    followup_action = Column(Text, nullable=True)
-    response = Column(Text, nullable=True)
-    source = Column(String(100), nullable=True)
+    # CRM ids: no foreign keys across modules.
+    customer_id = Column(Uuid, nullable=False, index=True)
+    crm_inquiry_id = Column(Uuid, nullable=True, index=True)
+    crm_inquiry_no = Column(String(20), nullable=True)
+    crm_activity_id = Column(Uuid, nullable=True)
+    idempotency_key = Column(String(120), nullable=True, unique=True)
+
+    # CRM lookup codes (validated by CRM).
+    channel = Column(String(80), nullable=False)
+    execution_status = Column(String(20), nullable=False)
+    type_code = Column(String(80), nullable=True)
+    location_code = Column(String(80), nullable=True)
+    category_code = Column(String(80), nullable=True)
+    activity_code = Column(String(80), nullable=False)
+    followup_action_code = Column(String(80), nullable=True)
+    response_code = Column(String(80), nullable=False)
+    source_code = Column(String(80), nullable=True)
+    application_type_code = Column(String(80), nullable=True)
+    followup_due_at = Column(DateTime(timezone=True), nullable=True)
     remark = Column(Text, nullable=True)
     requirement = Column(Text, nullable=True)
 
     dar_entry = relationship("DarEntry", back_populates="sales_detail")
-    customer = relationship("Customer", back_populates="sales_entries")
 
 
 class DarTaskEntry(Base, UUIDPrimaryKeyMixin, TimestampMixin):

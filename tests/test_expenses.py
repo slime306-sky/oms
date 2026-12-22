@@ -17,7 +17,6 @@ from os_oms.core.database import get_db as get_oms_db
 from os_oms.main import app
 from os_oms.model import (
     Base,
-    Customer,
     DarEntry,
     DarSalesEntry,
     DarType,
@@ -75,13 +74,7 @@ async def _setup_expense_env(tmp_path: Path):
             last_name="Verma",
             departments=[sales_dept, other_dept],
         )
-        customer = Customer(
-            name="Acme Corp",
-            contact_person="Ravi Patel",
-            area="SG Highway",
-            village_city="Ahmedabad",
-        )
-        oms_db.add_all([sales_dept, other_dept, emp, peer, mgr, customer])
+        oms_db.add_all([sales_dept, other_dept, emp, peer, mgr])
         await oms_db.flush()
 
         dar = DarEntry(
@@ -100,8 +93,11 @@ async def _setup_expense_env(tmp_path: Path):
         sales_detail = DarSalesEntry(
             dar_entry_id=dar.id,
             lead_type=SalesLeadType.NEW,
-            customer_id=customer.id,
-            activity="Product demo & pricing discussion",
+            customer_id=uuid4(),  # a CRM customer id; OMS holds no customer data
+            channel="VISIT",
+            execution_status="COMPLETED",
+            activity_code="DEMO",
+            response_code="WARM",
         )
         oms_db.add(sales_detail)
         await oms_db.commit()
@@ -211,7 +207,8 @@ async def test_expense_dar_autofill_totals_and_attachments(tmp_path: Path):
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # Create DAR-linked expense; call fields auto-fill from DAR + Customer
+            # Create DAR-linked expense; fields auto-fill from the DAR only (expenses are
+            # employee records and never read CRM customer data)
             res = await client.post(
                 "/oms/expenses",
                 json={
@@ -236,10 +233,10 @@ async def test_expense_dar_autofill_totals_and_attachments(tmp_path: Path):
             assert data["expense_date"] == "2026-12-10"
             assert data["department_id"] == env["sales_dept_id"]
             assert data["location"] == "Ahmedabad Office"
-            assert data["activity"] == "Product demo & pricing discussion"
-            assert data["call_name"] == "Acme Corp"
-            assert data["area"] == "SG Highway"
-            assert data["city"] == "Ahmedabad"
+            assert data["activity"] == "DEMO"
+            assert data["call_name"] is None
+            assert data["area"] is None
+            assert data["city"] is None
             # total = 450 + 100 + 80 + 1200 + 70 = 1900
             assert float(data["total"]) == 1900.0
             # grand_total = 1900 + 300 = 2200

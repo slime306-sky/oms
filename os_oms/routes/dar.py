@@ -1,7 +1,7 @@
 from datetime import date
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -10,12 +10,8 @@ from os_acm.core.database import get_db as get_acm_db
 from os_acm.integration import require_permission
 from os_acm.services.access import check_permission, get_current_user
 from os_oms.core.database import get_db
-from os_oms.model.customer import Customer
 from os_oms.model.dar import DarEntry, DarSalesEntry, DarType, SalesLeadType
 from os_oms.schema.dar import (
-    CustomerCreate,
-    CustomerResponse,
-    CustomerUpdate,
     DarEntryResponse,
     DarSalesCreate,
     DarTaskCreate,
@@ -27,6 +23,7 @@ from os_oms.services.dar import (
     ensure_dar_unlocked,
     load_dar_entry,
     update_dar_entry,
+    void_sales_in_crm,
 )
 
 router = APIRouter(prefix="/oms/dar", tags=["oms-dar"])
@@ -63,89 +60,6 @@ async def _load_authorized_dar(
 
 
 # ---------------------------------------------------------------------------
-# Customers (linked to Sales DAR)
-# ---------------------------------------------------------------------------
-
-
-@router.post(
-    "/customers",
-    response_model=CustomerResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-async def create_customer(
-    payload: CustomerCreate,
-    _user=Depends(require_permission("oms.customer.create", current_user=get_current_user)),
-    db: AsyncSession = Depends(get_db),
-) -> Customer:
-    """Create a customer record."""
-    customer = Customer(**payload.model_dump())
-    db.add(customer)
-    await db.commit()
-    await db.refresh(customer)
-    return customer
-
-
-@router.get("/customers", response_model=list[CustomerResponse])
-async def list_customers(
-    search: str | None = Query(default=None, description="Filter customers by name"),
-    _user=Depends(require_permission("oms.customer.list", current_user=get_current_user)),
-    db: AsyncSession = Depends(get_db),
-) -> list[Customer]:
-    """List customers, optionally filtered by name."""
-    query = select(Customer).order_by(Customer.name.asc())
-    if search:
-        query = query.where(Customer.name.ilike(f"%{search}%"))
-    result = await db.execute(query)
-    return list(result.scalars().all())
-
-
-@router.get("/customers/{customer_id}", response_model=CustomerResponse)
-async def read_customer(
-    customer_id: UUID,
-    _user=Depends(require_permission("oms.customer.read", current_user=get_current_user)),
-    db: AsyncSession = Depends(get_db),
-) -> Customer:
-    """Read a single customer."""
-    customer = await db.get(Customer, customer_id)
-    if customer is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found.")
-    return customer
-
-
-@router.patch("/customers/{customer_id}", response_model=CustomerResponse)
-async def update_customer(
-    customer_id: UUID,
-    payload: CustomerUpdate,
-    _user=Depends(require_permission("oms.customer.update", current_user=get_current_user)),
-    db: AsyncSession = Depends(get_db),
-) -> Customer:
-    """Update a customer."""
-    customer = await db.get(Customer, customer_id)
-    if customer is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found.")
-    for field, value in payload.model_dump(exclude_unset=True).items():
-        setattr(customer, field, value)
-    await db.commit()
-    await db.refresh(customer)
-    return customer
-
-
-@router.delete("/customers/{customer_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_customer(
-    customer_id: UUID,
-    _user=Depends(require_permission("oms.customer.delete", current_user=get_current_user)),
-    db: AsyncSession = Depends(get_db),
-) -> Response:
-    """Delete a customer."""
-    customer = await db.get(Customer, customer_id)
-    if customer is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found.")
-    await db.delete(customer)
-    await db.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
-# ---------------------------------------------------------------------------
 # DAR Entries (Sales & Task)
 # ---------------------------------------------------------------------------
 
@@ -157,13 +71,22 @@ async def delete_customer(
 )
 async def create_dar_sales(
     payload: DarSalesCreate,
+    idempotency_key: str | None = Header(default=None, max_length=100),
     user=Depends(require_permission("oms.dar.create", current_user=get_current_user)),
     db: AsyncSession = Depends(get_db),
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> DarEntry:
-    """Create a Sales DAR entry (new customer or old customer follow-up)."""
+    """Create a Sales DAR entry. CRM records it first (new lead → CRM customer + inquiry,
+    old lead → activity on the customer's open inquiry); a CRM rejection saves nothing.
+    Send an ``Idempotency-Key`` header to make retries safe."""
     await _ensure_reporty_allowed(acm_db, user.id, payload.reporty_id)
-    return await create_sales_dar(db, payload, default_reporty_id=user.id)
+    return await create_sales_dar(
+        db,
+        payload,
+        default_reporty_id=user.id,
+        acm_db=acm_db,
+        idempotency_key=idempotency_key,
+    )
 
 
 @router.post(
@@ -207,7 +130,7 @@ async def list_dar_entries(
     query = (
         select(DarEntry)
         .options(
-            selectinload(DarEntry.sales_detail).selectinload(DarSalesEntry.customer),
+            selectinload(DarEntry.sales_detail),
             selectinload(DarEntry.task_detail),
         )
         .order_by(DarEntry.activity_date.desc(), DarEntry.sr_no.desc())
@@ -258,7 +181,7 @@ async def patch_dar_entry(
 ) -> DarEntry:
     """Update a DAR entry."""
     entry = await _load_authorized_dar(db, acm_db, dar_id, user.id, write=True)
-    return await update_dar_entry(db, entry, payload)
+    return await update_dar_entry(db, entry, payload, actor_id=user.id, acm_db=acm_db)
 
 
 @router.delete("/{dar_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -271,6 +194,8 @@ async def delete_dar_entry(
     """Delete a DAR entry."""
     entry = await _load_authorized_dar(db, acm_db, dar_id, user.id, write=True)
     ensure_dar_unlocked(entry)
+    if entry.dar_type == DarType.SALES:
+        await void_sales_in_crm(entry, user.id, acm_db=acm_db)
     await db.delete(entry)
     await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

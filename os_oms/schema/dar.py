@@ -1,53 +1,44 @@
 from datetime import date, datetime, time
-from typing import Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 
 from os_oms.model.dar import DarType, SalesLeadType
 from os_oms.utils.limits import BoundedForm, LongText
 
+Code = Annotated[str, Field(min_length=1, max_length=80)]
 
-class CustomerBase(BaseModel):
+
+class CrmCustomerIn(BaseModel):
+    """New-lead customer details. CRM creates and owns the customer record."""
+
     name: str = Field(..., min_length=1, max_length=255)
     contact_person: str | None = Field(default=None, max_length=255)
+    phone: str | None = Field(default=None, max_length=50)
+    email: EmailStr | None = None
     area: str | None = Field(default=None, max_length=255)
-    village_city: str | None = Field(default=None, max_length=255)
-    contact_details: str | None = Field(default=None, max_length=255)
-    site_address: str | None = None
-    source: str | None = Field(default=None, max_length=100)
-    category: str | None = Field(default=None, max_length=100)
-    customer_type: str | None = Field(default=None, max_length=100)
-    remark: str | None = None
-    requirement: str | None = None
-
-
-class CustomerCreate(CustomerBase):
+    city: str | None = Field(default=None, max_length=255)
+    state: str | None = Field(default=None, max_length=255)
+    country: str | None = Field(default=None, max_length=255)
     site_address: LongText | None = None
-    remark: LongText | None = None
-    requirement: LongText | None = None
-
-
-class CustomerUpdate(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=255)
-    contact_person: str | None = Field(default=None, max_length=255)
-    area: str | None = Field(default=None, max_length=255)
-    village_city: str | None = Field(default=None, max_length=255)
-    contact_details: str | None = Field(default=None, max_length=255)
-    site_address: LongText | None = None
-    source: str | None = Field(default=None, max_length=100)
-    category: str | None = Field(default=None, max_length=100)
     customer_type: str | None = Field(default=None, max_length=100)
     remark: LongText | None = None
-    requirement: LongText | None = None
 
 
-class CustomerResponse(CustomerBase):
-    model_config = ConfigDict(from_attributes=True)
+class SalesActivityFields(BaseModel):
+    """CALL STATUS fields of a sales DAR, as CRM lookup codes."""
 
-    id: UUID
-    created_at: datetime
-    updated_at: datetime
+    channel: Code
+    execution_status: Literal["PLANNED", "COMPLETED"]
+    type_code: Code | None = None
+    location_code: Code | None = None
+    category_code: Code | None = None
+    activity_code: Code
+    followup_action_code: Code | None = None
+    response_code: Code
+    remark: LongText | None = None
+    followup_due_at: datetime | None = None
 
 
 class DarCommonCreate(BaseModel):
@@ -60,18 +51,15 @@ class DarCommonCreate(BaseModel):
     activity_time: time | None = None
 
 
-class DarSalesCreate(DarCommonCreate):
+class DarSalesCreate(DarCommonCreate, SalesActivityFields):
+    """New lead: customer details → CRM creates customer + inquiry.
+    Old lead: customer_id (CRM) → activity on that customer's latest open inquiry."""
+
     lead_type: SalesLeadType
     customer_id: UUID | None = None
-    customer: CustomerCreate | None = None
-
-    category: str | None = Field(default=None, max_length=100)
-    sales_type: str | None = Field(default=None, max_length=100)
-    activity: LongText = Field(..., min_length=1)
-    followup_action: LongText | None = None
-    response: LongText | None = None
-    source: str | None = Field(default=None, max_length=100)
-    remark: LongText | None = None
+    customer: CrmCustomerIn | None = None
+    source_code: Code | None = None
+    application_type_code: Code | None = None
     requirement: LongText | None = None
 
     @model_validator(mode="after")
@@ -82,9 +70,7 @@ class DarSalesCreate(DarCommonCreate):
             if self.customer_id is not None:
                 raise ValueError("customer_id must not be provided when lead_type is 'new'.")
             missing = [
-                field_name
-                for field_name in ("category", "sales_type", "source")
-                if not getattr(self, field_name)
+                name for name in ("source_code", "application_type_code") if not getattr(self, name)
             ]
             if missing:
                 raise ValueError(
@@ -93,6 +79,8 @@ class DarSalesCreate(DarCommonCreate):
         elif self.lead_type == SalesLeadType.OLD:
             if self.customer_id is None:
                 raise ValueError("customer_id is required when lead_type is 'old'.")
+            if self.customer is not None:
+                raise ValueError("customer details must not be provided when lead_type is 'old'.")
         return self
 
 
@@ -105,14 +93,21 @@ class DarTaskCreate(DarCommonCreate):
 
 
 class DarSalesUpdate(BaseModel):
-    category: str | None = Field(default=None, max_length=100)
-    sales_type: str | None = Field(default=None, max_length=100)
-    activity: LongText | None = Field(default=None, min_length=1)
-    followup_action: LongText | None = None
-    response: LongText | None = None
-    source: str | None = Field(default=None, max_length=100)
+    """Only activity fields can be corrected. Lead type and customer are fixed at creation;
+    customer and requirement changes are made in CRM."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    channel: Code | None = None
+    execution_status: Literal["PLANNED", "COMPLETED"] | None = None
+    type_code: Code | None = None
+    location_code: Code | None = None
+    category_code: Code | None = None
+    activity_code: Code | None = None
+    followup_action_code: Code | None = None
+    response_code: Code | None = None
     remark: LongText | None = None
-    requirement: LongText | None = None
+    followup_due_at: datetime | None = None
 
 
 class DarTaskUpdate(BaseModel):
@@ -136,13 +131,20 @@ class DarSalesDetailResponse(BaseModel):
     id: UUID
     lead_type: SalesLeadType
     customer_id: UUID
-    customer: CustomerResponse | None = None
-    category: str | None = None
-    sales_type: str | None = None
-    activity: str
-    followup_action: str | None = None
-    response: str | None = None
-    source: str | None = None
+    crm_inquiry_id: UUID | None = None
+    crm_inquiry_no: str | None = None
+    crm_activity_id: UUID | None = None
+    channel: str
+    execution_status: str
+    type_code: str | None = None
+    location_code: str | None = None
+    category_code: str | None = None
+    activity_code: str
+    followup_action_code: str | None = None
+    response_code: str
+    source_code: str | None = None
+    application_type_code: str | None = None
+    followup_due_at: datetime | None = None
     remark: str | None = None
     requirement: str | None = None
     created_at: datetime

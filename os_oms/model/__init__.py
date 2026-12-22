@@ -7,7 +7,6 @@ from os_oms.model.attendance import (
 )
 from os_oms.model.base import Base
 from os_oms.model.category import Category
-from os_oms.model.customer import Customer
 from os_oms.model.dar import DarEntry, DarSalesEntry, DarTaskEntry, DarType, SalesLeadType
 from os_oms.model.department import Department, employee_departments
 from os_oms.model.employee import Employee, Gender
@@ -37,7 +36,6 @@ __all__ = [
     "AttendanceVerificationMethod",
     "Base",
     "Category",
-    "Customer",
     "DarEntry",
     "DarSalesEntry",
     "DarTaskEntry",
