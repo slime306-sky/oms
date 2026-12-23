@@ -16,7 +16,7 @@ dependencies = [
     "os-acm @ git+https://github.com/LA-Lets/access_control.git@main",
     "os-auth @ git+https://github.com/LA-Lets/auth.git@main",
     # CRM owns customers and inquiries; OMS calls os_crm.integration in-process.
-    "os-crm @ git+https://github.com/LA-Lets/crm.git@main",
+    "os-crm @ git+https://github.com/slime306-sky/crm.git@main",
     "pydantic-settings>=2.6,<3.0",
     "python-dotenv>=1.0,<2.0",
     "python-multipart>=0.0.9,<1.0",
